@@ -1935,5 +1935,90 @@ if(window.visualViewport)window.visualViewport.addEventListener('resize',size);
 patterns();pose();size();requestAnimationFrame(frame);
 })();
 </script>
+<script>
+/* Lyria 4 BGM add-only module (2026-12-24 lyria-catchup c33, Carbon design 9e804d0a04bb28ea). Existing audio code is untouched. */
+(function(){
+  var CFG = {src:'bgm_main.mp3', start:1.50, end:174.30, xfade:3.20, base:0.126, fadein:2.40, delay:0.35, duck:0.50, duckAttack:0.08, duckHold:1.10, duckRelease:1.40};
+  var ctx=null, buf=null, master=null, visNode=null, duck=null, fadeNode=null, started=false, nextTime=0, timer=null, firstTrack=true, releaseTimer=null;
+  function curve(kind){
+    var a=new Float32Array(256);
+    for(var i=0;i<256;i++){ var x=i/255; a[i]= kind==='sin'? Math.sin(x*Math.PI/2) : kind==='cos'? Math.cos(x*Math.PI/2) : x*x; }
+    return a;
+  }
+  var SIN=curve('sin'), COS=curve('cos'), SQ=curve('sq');
+  function playTrack(when){
+    var src=ctx.createBufferSource(); src.buffer=buf;
+    var g=ctx.createGain();
+    src.connect(g); g.connect(duck);
+    var L=CFG.end-CFG.start;
+    if(firstTrack){ g.gain.setValueAtTime(1.0, when); firstTrack=false; }
+    else { g.gain.setValueCurveAtTime(SIN, when, CFG.xfade); }
+    g.gain.setValueCurveAtTime(COS, when+L-CFG.xfade, CFG.xfade);
+    src.start(when, CFG.start, L);
+    src.stop(when+L+0.1);
+  }
+  function schedule(){
+    nextTime=ctx.currentTime+0.06+CFG.delay;
+    playTrack(nextTime);
+    var period=(CFG.end-CFG.start)-CFG.xfade;
+    nextTime+=period;
+    timer=setInterval(function(){
+      if(!ctx) return;
+      while(nextTime < ctx.currentTime+1.5){ playTrack(nextTime); nextTime+=period; }
+    },250);
+  }
+  function duckDown(){
+    if(!duck||!ctx) return;
+    if(releaseTimer){ clearTimeout(releaseTimer); releaseTimer=null; }
+    var now=ctx.currentTime;
+    duck.gain.cancelScheduledValues(now);
+    duck.gain.setValueAtTime(duck.gain.value, now);
+    duck.gain.linearRampToValueAtTime(CFG.duck, now+CFG.duckAttack);
+  }
+  function duckUp(){
+    if(!duck||!ctx) return;
+    if(releaseTimer){ clearTimeout(releaseTimer); }
+    releaseTimer=setTimeout(function(){
+      if(!duck||!ctx) return;
+      var now=ctx.currentTime;
+      duck.gain.cancelScheduledValues(now);
+      duck.gain.setValueAtTime(duck.gain.value, now);
+      duck.gain.linearRampToValueAtTime(1.0, now+CFG.duckRelease);
+    }, CFG.duckHold*1000);
+  }
+  window.__lyriaDuck={down:duckDown, up:duckUp};
+  function start(){
+    if(started) return; started=true;
+    try{
+      var AC=window.AudioContext||window.webkitAudioContext; if(!AC) return;
+      ctx=new AC();
+      duck=ctx.createGain(); duck.gain.value=1.0;
+      fadeNode=ctx.createGain(); fadeNode.gain.value=0;
+      master=ctx.createGain(); master.gain.value=CFG.base;
+      visNode=ctx.createGain(); visNode.gain.value=1.0;
+      duck.connect(fadeNode); fadeNode.connect(master); master.connect(visNode); visNode.connect(ctx.destination);
+      if(ctx.state==='suspended'){ ctx.resume(); }
+      fadeNode.gain.setValueAtTime(0, ctx.currentTime+CFG.delay);
+      fadeNode.gain.setValueCurveAtTime(SQ, ctx.currentTime+CFG.delay, CFG.fadein);
+      fetch(CFG.src).then(function(r){return r.arrayBuffer();}).then(function(ab){ return ctx.decodeAudioData(ab); })
+      .then(function(b){ buf=b; schedule(); window.__lyriaBgm={playing:true, duration:b.duration, ctxState:ctx.state, ctx:ctx}; })
+      .catch(function(e){ window.__lyriaBgm={playing:false, error:String(e)}; });
+    }catch(e){ window.__lyriaBgm={playing:false, error:String(e)}; }
+  }
+  document.addEventListener('pointerdown', start);
+  var firstTap=true;
+  window.addEventListener('pointerdown',function(){
+    if(firstTap){ firstTap=false; return; }
+    duckDown();
+  }, {passive:true});
+  window.addEventListener('pointerup', duckUp, {passive:true});
+  window.addEventListener('pointercancel', duckUp, {passive:true});
+  window.addEventListener('blur', duckUp);
+  document.addEventListener('visibilitychange',function(){
+    if(!visNode||!ctx) return;
+    visNode.gain.setTargetAtTime(document.hidden?0:1.0, ctx.currentTime, 0.034);
+  });
+})();
+</script>
 </body>
 </html>
