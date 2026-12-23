@@ -4002,5 +4002,135 @@
   requestAnimationFrame(frame);
 })();
 </script>
+<script>
+// Lyria BGM add-only module for 261224-c34 (Carbon design 2026-12-24).
+// Own AudioContext + 4-stage gain chain; never touches the game's existing audio.
+(function(){
+  var START=0.320, END=101.654, XFADE=2.667;
+  var L=END-START, PERIOD=L-XFADE; // 101.334 / 98.667
+  var BASE=0.1585, START_DELAY=0.200, FADEIN=2.000;
+  var ctx=null, buffer=null, master=null, fadeGain=null, duckGain=null;
+  var started=false, startAt=0, nextSlotTime=0, slotCount=0, schedTimer=null;
+  var N=64, cosCurve=new Float32Array(N), sinCurve=new Float32Array(N);
+  for(var i=0;i<N;i++){ var u=i/(N-1); cosCurve[i]=Math.cos(Math.PI/2*u); sinCurve[i]=Math.sin(Math.PI/2*u); }
+  function makeSlot(when, first){
+    var src=ctx.createBufferSource(); src.buffer=buffer;
+    var g=ctx.createGain();
+    src.connect(g); g.connect(duckGain);
+    src.start(when, START, L+0.05);
+    src.stop(when+L+0.1);
+    if(first){
+      g.gain.setValueAtTime(1, when);
+    }else{
+      g.gain.setValueCurveAtTime(sinCurve, when, XFADE);
+    }
+    g.gain.setValueAtTime(1, when+PERIOD);
+    g.gain.setValueCurveAtTime(cosCurve, when+PERIOD, XFADE);
+  }
+  function scheduler(){
+    if(!ctx||!buffer) return;
+    while(nextSlotTime < ctx.currentTime + 1.0){
+      makeSlot(nextSlotTime, slotCount===0);
+      slotCount++;
+      nextSlotTime += PERIOD;
+    }
+  }
+  // ---- ducking (pointer hold) ----
+  var activePointerId=null, holdStart=0, duckTimer=null;
+  function duckTo(target, ramp){
+    if(!duckGain) return;
+    var t=ctx.currentTime;
+    duckGain.gain.cancelScheduledValues(t);
+    duckGain.gain.setValueAtTime(duckGain.gain.value, t);
+    duckGain.gain.linearRampToValueAtTime(target, t+ramp);
+  }
+  function onDown(e){
+    unlock();
+    if(activePointerId!==null) return;
+    activePointerId=e.pointerId; holdStart=performance.now();
+    if(started && duckGain) duckTo(0.841, 0.180);
+    if(duckTimer) clearInterval(duckTimer);
+    duckTimer=setInterval(function(){
+      if(!started||!duckGain||activePointerId===null) return;
+      var hold=(performance.now()-holdStart)/1000;
+      if(hold>=1.5){
+        var f=Math.min(1,(hold-1.5)/1.5);
+        var target=0.841+(0.708-0.841)*f;
+        duckGain.gain.setTargetAtTime(target, ctx.currentTime, 0.080);
+      }
+    },100);
+  }
+  function onUp(e){
+    if(activePointerId===null||e.pointerId!==activePointerId) return;
+    activePointerId=null;
+    if(duckTimer){ clearInterval(duckTimer); duckTimer=null; }
+    if(started && duckGain) duckTo(1.0, 0.450);
+  }
+  // ---- visibility ----
+  var suspendTimer=null;
+  document.addEventListener('visibilitychange', function(){
+    if(!started||!ctx) return;
+    if(document.visibilityState==='hidden'){
+      var t=ctx.currentTime;
+      fadeGain.gain.cancelScheduledValues(t);
+      fadeGain.gain.setValueAtTime(fadeGain.gain.value, t);
+      fadeGain.gain.linearRampToValueAtTime(0, t+0.120);
+      activePointerId=null;
+      if(duckTimer){ clearInterval(duckTimer); duckTimer=null; }
+      if(duckGain){ duckGain.gain.cancelScheduledValues(t); duckGain.gain.setValueAtTime(1.0, t); }
+      if(suspendTimer) clearTimeout(suspendTimer);
+      suspendTimer=setTimeout(function(){ if(ctx) ctx.suspend(); }, 140);
+    }else{
+      if(suspendTimer){ clearTimeout(suspendTimer); suspendTimer=null; }
+      if(ctx.state!=='running'){ ctx.resume(); }
+      scheduler();
+      var t2=ctx.currentTime;
+      fadeGain.gain.cancelScheduledValues(t2);
+      fadeGain.gain.setValueAtTime(fadeGain.gain.value, t2);
+      fadeGain.gain.linearRampToValueAtTime(1, t2+0.400);
+    }
+  });
+  // ---- start ----
+  function begin(){
+    if(started) return; started=true;
+    startAt=ctx.currentTime+START_DELAY;
+    fadeGain.gain.setValueAtTime(0, startAt);
+    fadeGain.gain.linearRampToValueAtTime(1, startAt+FADEIN);
+    nextSlotTime=startAt;
+    scheduler();
+    schedTimer=setInterval(scheduler, 250);
+    window.__lyriaBgm={playing:true, ctx:ctx, duration:buffer.duration};
+  }
+  function unlock(){
+    try{
+      var AC=window.AudioContext||window.webkitAudioContext; if(!AC) return;
+      if(!ctx){
+        ctx=new AC();
+        master=ctx.createGain(); master.gain.value=BASE;
+        fadeGain=ctx.createGain(); fadeGain.gain.value=1;
+        duckGain=ctx.createGain(); duckGain.gain.value=1;
+        duckGain.connect(fadeGain); fadeGain.connect(master); master.connect(ctx.destination);
+        fetch('bgm_main.mp3').then(function(r){return r.arrayBuffer();}).then(function(ab){
+          return ctx.decodeAudioData(ab);
+        }).then(function(buf){
+          buffer=buf;
+          if(ctx.state==='running') begin();
+        }).catch(function(e){ window.__lyriaBgm={playing:false,error:String(e)}; });
+      }
+      if(ctx.state!=='running'){ ctx.resume(); }
+      if(buffer && ctx.state==='running') begin();
+    }catch(e){ window.__lyriaBgm={playing:false,error:String(e)}; }
+  }
+  var cvs=document.getElementById('c');
+  var target=cvs||document;
+  target.addEventListener('pointerdown', onDown, {passive:true});
+  document.addEventListener('pointerdown', unlock, {passive:true});
+  window.addEventListener('pointerup', onUp, {passive:true});
+  window.addEventListener('pointercancel', onUp, {passive:true});
+  document.addEventListener('touchend', unlock, {passive:true});
+  document.addEventListener('click', unlock, {passive:true});
+})();
+
+</script>
 </body>
 </html>
