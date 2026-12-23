@@ -1,0 +1,4226 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<title>せくらべで じめんを ほる</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    overscroll-behavior: none;
+    background-color: #1a1714;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 12px 48px rgba(0, 0, 0, 0.45);
+  }
+</style>
+</head>
+<body>
+<canvas id="stage"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const W = 1366;
+  const H = 1024;
+  const GROUND_Y = 700;
+  const LINE_Y = 480;
+
+  const CELL_W = 2;
+  const CELLS = 683;
+  const rounds = [
+    { pair: ['fox', 'pup'], heights: [264, 264], depth: 84, rate: 0.184,
+      soil: [[249,211,141],[187,111,63],[120,67,43]], finds: [[0],[0]] },
+    { pair: ['rabbit', 'alpaca'], heights: [320, 310], depth: 140, rate: 0.242,
+      soil: [[255,195,147],[223,117,88],[143,66,63]], finds: [[1,2],[2,1]] },
+    { pair: ['giraffe', 'elephant'], heights: [368, 358], depth: 188, rate: 0.274,
+      soil: [[234,181,112],[152,131,118],[83,76,93]], finds: [[3,4],[2,3]] },
+    { pair: ['monkey', 'penguin'], heights: [412, 400], depth: 232, rate: 0.31,
+      soil: [[254,190,100],[129,142,171],[82,59,112]], finds: [[4,5],[4,6]] }
+  ];
+  let round = 0;
+  let stage = rounds[0];
+  let MAX_DEPTH = stage.depth;
+  const FLASH_TIME = 0.34;
+  const REPOSE_THRESHOLD = 3.2;
+  let LAYER_BOTTOM = [18, 42, MAX_DEPTH];
+
+  const LEFT_ZONE_MIN_X = 230;
+  const LEFT_ZONE_MAX_X = 450;
+  const RIGHT_ZONE_MIN_X = 916;
+  const RIGHT_ZONE_MAX_X = 1136;
+  const PROT_MIN_X = 563;
+  const PROT_MAX_X = 803;
+
+  const LEFT_CELL_MIN = Math.floor(LEFT_ZONE_MIN_X / CELL_W);
+  const LEFT_CELL_MAX = Math.floor(LEFT_ZONE_MAX_X / CELL_W) - 1;
+  const RIGHT_CELL_MIN = Math.floor(RIGHT_ZONE_MIN_X / CELL_W);
+  const RIGHT_CELL_MAX = Math.floor(RIGHT_ZONE_MAX_X / CELL_W) - 1;
+  const PROT_CELL_MIN = Math.floor(PROT_MIN_X / CELL_W);
+  const PROT_CELL_MAX = Math.ceil(PROT_MAX_X / CELL_W);
+
+  const MAX_PARTICLES = 1000;
+  const MAX_STONES = 50;
+  const AIR_LEAVES_COUNT = 16;
+  const MAX_SETTLED_LEAVES = 80;
+  const GRASS_COUNT = 32;
+  const CLOUD_COUNT = 5;
+
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: false });
+
+  let dpr = 1;
+  let cssWidth = W;
+  let cssHeight = H;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const winW = window.innerWidth;
+    const winH = window.innerHeight;
+    const scale = Math.min(winW / W, winH / H);
+    cssWidth = Math.floor(W * scale);
+    cssHeight = Math.floor(H * scale);
+    canvas.style.width = cssWidth + 'px';
+    canvas.style.height = cssHeight + 'px';
+    canvas.width = W * dpr;
+    canvas.height = H * dpr;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+  resizeCanvas();
+
+  window.addEventListener('contextmenu', (e) => e.preventDefault());
+  document.addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
+
+  function clamp(v, min, max) {
+    return v < min ? min : v > max ? max : v;
+  }
+  function lerp(a, b, t) {
+    return a + (b - a) * t;
+  }
+  function smoothstep(e0, e1, x) {
+    const t = clamp((x - e0) / (e1 - e0), 0, 1);
+    return t * t * (3 - 2 * t);
+  }
+  function lerpRGB(c1, c2, t) {
+    return [
+      Math.round(lerp(c1[0], c2[0], t)),
+      Math.round(lerp(c1[1], c2[1], t)),
+      Math.round(lerp(c1[2], c2[2], t))
+    ];
+  }
+  function rgbStr(c, a = 1) {
+    if (a >= 0.999) return `rgb(${c[0]},${c[1]},${c[2]})`;
+    return `rgba(${c[0]},${c[1]},${c[2]},${a.toFixed(3)})`;
+  }
+
+  // ============================================================================
+  // Procedural Web Audio Engine
+  // ============================================================================
+  const Sound = (() => {
+    let actx = null;
+    let masterGain = null;
+    let noiseBuffer = null;
+
+    let windGain = null;
+    let windFilter = null;
+
+    let digGain = null;
+    let digFilter = null;
+    let targetDigGain = 0;
+    let targetDigFreq = 1100;
+
+    let slideGain = null;
+    let slideFilter = null;
+    let targetSlideGain = 0;
+
+    let lastStoneSoundTime = 0;
+    let isSilenced = false;
+
+    function createNoiseBuffer(context) {
+      const length = context.sampleRate * 2.5;
+      const buffer = context.createBuffer(1, length, context.sampleRate);
+      const data = buffer.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < length; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.997 * b0 + white * 0.029;
+        b1 = 0.985 * b1 + white * 0.032;
+        b2 = 0.950 * b2 + white * 0.048;
+        data[i] = clamp((b0 + b1 + b2 + white * 0.18) * 1.6, -1, 1);
+      }
+      return buffer;
+    }
+
+    function init() {
+      if (!actx) {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) return;
+        actx = new AudioCtx();
+        noiseBuffer = createNoiseBuffer(actx);
+
+        masterGain = actx.createGain();
+        masterGain.gain.value = 0.85;
+        masterGain.connect(actx.destination);
+
+        // Wind continuous layer
+        const windSrc = actx.createBufferSource();
+        windSrc.buffer = noiseBuffer;
+        windSrc.loop = true;
+        windFilter = actx.createBiquadFilter();
+        windFilter.type = 'bandpass';
+        windFilter.frequency.value = 340;
+        windFilter.Q.value = 1.6;
+        windGain = actx.createGain();
+        windGain.gain.value = 0.015;
+        windSrc.connect(windFilter);
+        windFilter.connect(windGain);
+        windGain.connect(masterGain);
+        windSrc.start();
+
+        // Continuous sand digging layer
+        const digSrc = actx.createBufferSource();
+        digSrc.buffer = noiseBuffer;
+        digSrc.loop = true;
+        digSrc.loopStart = 0.2;
+        digSrc.loopEnd = 2.3;
+        digFilter = actx.createBiquadFilter();
+        digFilter.type = 'bandpass';
+        digFilter.frequency.value = 1200;
+        digFilter.Q.value = 1.05;
+        digGain = actx.createGain();
+        digGain.gain.value = 0;
+        digSrc.connect(digFilter);
+        digFilter.connect(digGain);
+        digGain.connect(masterGain);
+        digSrc.start();
+
+        // Continuous sand sliding layer
+        const slideSrc = actx.createBufferSource();
+        slideSrc.buffer = noiseBuffer;
+        slideSrc.loop = true;
+        slideSrc.loopStart = 0.5;
+        slideSrc.loopEnd = 2.4;
+        slideFilter = actx.createBiquadFilter();
+        slideFilter.type = 'bandpass';
+        slideFilter.frequency.value = 1750;
+        slideFilter.Q.value = 0.85;
+        slideGain = actx.createGain();
+        slideGain.gain.value = 0;
+        slideSrc.connect(slideFilter);
+        slideFilter.connect(slideGain);
+        slideGain.connect(masterGain);
+        slideSrc.start();
+      }
+      if (actx && actx.state === 'suspended') {
+        actx.resume();
+      }
+    }
+
+    function setDigFeedback(speedNorm) {
+      if (!actx || isSilenced) return;
+      targetDigGain = clamp(speedNorm * 0.22, 0, 0.20);
+      targetDigFreq = 900 + clamp(speedNorm, 0, 1.5) * 1150;
+    }
+
+    function setSlideFeedback(slideAmount) {
+      if (!actx || isSilenced) return;
+      targetSlideGain = clamp(slideAmount * 0.012, 0, 0.055);
+    }
+
+    function update(dt, windStrength, elapsed) {
+      if (!actx) return;
+      const now = actx.currentTime;
+      if (isSilenced) {
+        targetDigGain = 0;
+        targetSlideGain = 0;
+        return;
+      }
+      const wFreq = 290 + windStrength * 130 + Math.sin(elapsed * 0.7) * 55;
+      const wAmp = 0.013 + windStrength * 0.016 + Math.sin(elapsed * 0.43) * 0.004;
+      windFilter.frequency.setTargetAtTime(wFreq, now, 0.12);
+      windGain.gain.setTargetAtTime(Math.max(0.005, wAmp), now, 0.15);
+
+      digFilter.frequency.setTargetAtTime(targetDigFreq, now, 0.03);
+      digGain.gain.setTargetAtTime(targetDigGain, now, 0.035);
+      targetDigGain *= Math.pow(0.001, dt);
+
+      slideGain.gain.setTargetAtTime(targetSlideGain, now, 0.06);
+      targetSlideGain *= Math.pow(0.01, dt);
+    }
+
+    function setSilence(silent) {
+      isSilenced = silent;
+      if (!actx || !masterGain) return;
+      const now = actx.currentTime;
+      masterGain.gain.cancelScheduledValues(now);
+      if (silent) {
+        masterGain.gain.setValueAtTime(masterGain.gain.value, now);
+        masterGain.gain.linearRampToValueAtTime(0.0, now + 0.014);
+        if (digGain) digGain.gain.setTargetAtTime(0, now, 0.008);
+        if (slideGain) slideGain.gain.setTargetAtTime(0, now, 0.008);
+      } else {
+        masterGain.gain.setValueAtTime(0.0, now);
+        masterGain.gain.linearRampToValueAtTime(0.85, now + 0.35);
+      }
+    }
+
+    function playTapSand() {
+      if (!actx || isSilenced) return;
+      const now = actx.currentTime;
+      const src = actx.createBufferSource();
+      src.buffer = noiseBuffer;
+      src.playbackRate.value = 1.1 + Math.random() * 0.25;
+      const bp = actx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1450, now);
+      bp.frequency.exponentialRampToValueAtTime(850, now + 0.09);
+      bp.Q.value = 1.2;
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.11, now + 0.01);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + 0.11);
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(masterGain);
+      src.start(now, Math.random() * 1.5, 0.13);
+    }
+
+    function playSolidKnock() {
+      if (!actx || isSilenced) return;
+      const now = actx.currentTime;
+      const osc = actx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(195, now);
+      osc.frequency.exponentialRampToValueAtTime(82, now + 0.055);
+
+      const click = actx.createOscillator();
+      click.type = 'sine';
+      click.frequency.setValueAtTime(460, now);
+      click.frequency.exponentialRampToValueAtTime(190, now + 0.025);
+
+      const g = actx.createGain();
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.13, now + 0.003);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + 0.065);
+
+      const cg = actx.createGain();
+      cg.gain.setValueAtTime(0.06, now);
+      cg.gain.exponentialRampToValueAtTime(0.0008, now + 0.028);
+
+      osc.connect(g);
+      g.connect(masterGain);
+      click.connect(cg);
+      cg.connect(masterGain);
+
+      osc.start(now);
+      osc.stop(now + 0.07);
+      click.start(now);
+      click.stop(now + 0.032);
+    }
+
+    function playStoneClick(radius, impactSpeed) {
+      if (!actx || isSilenced) return;
+      const now = actx.currentTime;
+      if (now - lastStoneSoundTime < 0.024) return;
+      lastStoneSoundTime = now;
+
+      const sizeFactor = clamp((radius - 3) / 4.5, 0, 1);
+      const baseFreq = lerp(1380, 740, sizeFactor) * (0.94 + Math.random() * 0.12);
+      const vol = clamp(impactSpeed / 260, 0.12, 1.0) * 0.095;
+
+      const osc1 = actx.createOscillator();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(baseFreq, now);
+      osc1.frequency.exponentialRampToValueAtTime(baseFreq * 0.76, now + 0.042);
+
+      const osc2 = actx.createOscillator();
+      osc2.type = 'triangle';
+      osc2.frequency.setValueAtTime(baseFreq * 1.62, now);
+      osc2.frequency.exponentialRampToValueAtTime(baseFreq * 1.2, now + 0.026);
+
+      const g1 = actx.createGain();
+      g1.gain.setValueAtTime(0.001, now);
+      g1.gain.linearRampToValueAtTime(vol, now + 0.002);
+      g1.gain.exponentialRampToValueAtTime(0.0006, now + 0.048);
+
+      const g2 = actx.createGain();
+      g2.gain.setValueAtTime(vol * 0.45, now);
+      g2.gain.exponentialRampToValueAtTime(0.0006, now + 0.028);
+
+      osc1.connect(g1);
+      g1.connect(masterGain);
+      osc2.connect(g2);
+      g2.connect(masterGain);
+
+      osc1.start(now);
+      osc1.stop(now + 0.052);
+      osc2.start(now);
+      osc2.stop(now + 0.032);
+    }
+
+    function playWarmAfterglow() {
+      if (!actx) return;
+      const now = actx.currentTime;
+      const notes = [
+        { freq: 349.23, delay: 0.04, dur: 1.9, amp: 0.11 }, // F4
+        { freq: 523.25, delay: 0.42, dur: 2.7, amp: 0.125 } // C5
+      ];
+      for (const n of notes) {
+        const t0 = now + n.delay;
+        const oscMain = actx.createOscillator();
+        oscMain.type = 'sine';
+        oscMain.frequency.setValueAtTime(n.freq, t0);
+
+        const oscWarm = actx.createOscillator();
+        oscWarm.type = 'triangle';
+        oscWarm.frequency.setValueAtTime(n.freq * 2.0, t0);
+
+        const lp = actx.createBiquadFilter();
+        lp.type = 'lowpass';
+        lp.frequency.setValueAtTime(1400, t0);
+        lp.frequency.exponentialRampToValueAtTime(480, t0 + n.dur);
+
+        const gMain = actx.createGain();
+        gMain.gain.setValueAtTime(0.0001, t0);
+        gMain.gain.linearRampToValueAtTime(n.amp, t0 + 0.035);
+        gMain.gain.exponentialRampToValueAtTime(0.0005, t0 + n.dur);
+
+        const gWarm = actx.createGain();
+        gWarm.gain.setValueAtTime(0.0001, t0);
+        gWarm.gain.linearRampToValueAtTime(n.amp * 0.22, t0 + 0.025);
+        gWarm.gain.exponentialRampToValueAtTime(0.0004, t0 + n.dur * 0.65);
+
+        oscMain.connect(lp);
+        oscWarm.connect(gWarm);
+        gWarm.connect(lp);
+        lp.connect(gMain);
+        gMain.connect(masterGain);
+
+        oscMain.start(t0);
+        oscMain.stop(t0 + n.dur + 0.05);
+        oscWarm.start(t0);
+        oscWarm.stop(t0 + n.dur + 0.05);
+      }
+    }
+
+    return {
+      init,
+      setDigFeedback,
+      setSlideFeedback,
+      update,
+      setSilence,
+      playTapSand,
+      playSolidKnock,
+      playStoneClick,
+      playWarmAfterglow
+    };
+  })();
+
+  // ============================================================================
+  // World & Simulation State
+  // ============================================================================
+  // Independent short voices. Only the pluck sounds in the quiet beat.
+  const Chimes = (() => {
+    let audio;
+    const voices = new Set();
+    const notes = [523.25, 587.33, 659.25, 783.99, 880, 1046.5, 1174.66, 1318.51];
+    function init() {
+      const Audio = window.AudioContext || window.webkitAudioContext;
+      if (!audio && Audio) audio = new Audio();
+      if (audio?.state === 'suspended') audio.resume();
+    }
+    function voice(freq, end, duration, volume, wave = 'sine') {
+      if (!audio || isResetting) return;
+      const t = audio.currentTime;
+      const osc = audio.createOscillator(), gain = audio.createGain();
+      osc.type = wave;
+      osc.frequency.setValueAtTime(freq, t);
+      osc.frequency.exponentialRampToValueAtTime(end, t + duration * 0.72);
+      gain.gain.setValueAtTime(0, t);
+      gain.gain.linearRampToValueAtTime(volume, t + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.0001, t + duration);
+      osc.connect(gain);
+      gain.connect(audio.destination);
+      voices.add(gain);
+      osc.onended = () => voices.delete(gain);
+      osc.start(t);
+      osc.stop(t + duration + 0.02);
+    }
+    return {
+      init,
+      pluck() {
+        if (!audio) return;
+        for (const gain of voices) {
+          gain.gain.cancelScheduledValues(audio.currentTime);
+          gain.gain.setTargetAtTime(0, audio.currentTime, 0.004);
+        }
+        voice(784, 784, 0.73, 0.15, 'triangle');
+      },
+      pop() { voice(154, 862, 0.21, 0.14); },
+      note(i) {
+        if (!climaxFreezeActive) voice(notes[i % notes.length], notes[i % notes.length], 0.39, 0.065);
+      }
+    };
+  })();
+
+  const excavated = new Float32Array(CELLS);
+  const depositSum = new Float32Array(CELLS);
+  const looseSurface = new Float32Array(CELLS);
+  const elevation = new Float32Array(CELLS);
+  const surfaceY = new Float32Array(CELLS);
+  // Combine grains of each color in extraction order even if their flights overlap.
+  const deposits = Array.from({ length: CELLS }, () => [0, 0, 0]);
+
+  // Save the volume and pigment of each completed layer. The oldest
+  // strata compact into one foundation so the endless loop stays bounded.
+  const bands = [];
+  const archivedVolume = new Float64Array(CELLS);
+
+  function archiveMounds() {
+    for (const p of particles) if (p.active && p.vol > 0) landParticle(p);
+    spreadLoads();
+    for (let id = 0; id < 3; id++) {
+      const volume = new Float64Array(CELLS);
+      for (let i = 0; i < CELLS; i++) {
+        if (isDiggableCell(i) || isProtectedCell(i)) continue;
+        volume[i] = deposits[i][id];
+        archivedVolume[i] += volume[i];
+      }
+      bands.push({volume, color: stage.soil[id]});
+    }
+    while (bands.length > 18) {
+      const first = bands.shift();
+      for (let i = 0; i < CELLS; i++) bands[0].volume[i] += first.volume[i];
+      bands[0].color = [134,74,43];
+    }
+  }
+
+  function bankHeight(i, volume) {
+    if (!volume || isDiggableCell(i)) return volume;
+    const outer = i < LEFT_CELL_MIN || i > RIGHT_CELL_MAX;
+    const x = Math.min(i + 0.5, CELLS - i - 0.5) * CELL_W;
+    const u = outer ? (x - 130) / 98 : (x - 504) / 54;
+    const cap = (outer ? 192 : 128) * (1 - 0.86 * Math.min(1, u * u));
+    const raw = volume / bankWidth(i);
+    return cap * raw / (cap + raw);
+  }
+
+  function isProtectedCell(i) {
+    return i >= PROT_CELL_MIN && i <= PROT_CELL_MAX;
+  }
+  function isDiggableCell(i) {
+    return (i >= LEFT_CELL_MIN && i <= LEFT_CELL_MAX) ||
+           (i >= RIGHT_CELL_MIN && i <= RIGHT_CELL_MAX);
+  }
+  function depthToLayerId(depth) {
+    if (depth < LAYER_BOTTOM[0]) return 0;
+    if (depth < LAYER_BOTTOM[1]) return 1;
+    return 2;
+  }
+
+  // The inner banks are narrow and fan out farther towards the viewer.
+  // Store the full volume in deposits, project only its height into the view.
+  function bankWidth(i) {
+    if (isDiggableCell(i)) return 1;
+    return i > LEFT_CELL_MAX && i < RIGHT_CELL_MIN ? 2.85 : 1.38;
+  }
+
+  function syncCell(i) {
+    const arr = deposits[i];
+    const sum = arr[0] + arr[1] + arr[2];
+    depositSum[i] = sum;
+    elevation[i] = bankHeight(i, archivedVolume[i] + sum) - excavated[i];
+    looseSurface[i] = bankHeight(i, archivedVolume[i]) + sum / bankWidth(i);
+    surfaceY[i] = GROUND_Y - elevation[i];
+  }
+
+  function clampLandingCell(i, fromX) {
+    i = clamp(i, 3, CELLS - 4);
+    if (isProtectedCell(i)) {
+      const midProt = (PROT_CELL_MIN + PROT_CELL_MAX) * 0.5;
+      const refCell = fromX !== undefined ? fromX / CELL_W : i;
+      if (refCell <= midProt) {
+        i = PROT_CELL_MIN - 1;
+      } else {
+        i = PROT_CELL_MAX + 1;
+      }
+    }
+    return i;
+  }
+
+  function addDepositToCell(i, layerId, h, fromX) {
+    if (h <= 0.00001) return;
+    i = clampLandingCell(i, fromX);
+    deposits[i][layerId] += h;
+    syncCell(i);
+  }
+
+  // Extract soil from cell: returns array of { id, h } chunks removed
+  function extractSoilFromCell(i, amount, allowBaseDig) {
+    if (amount <= 0 || isProtectedCell(i)) return [];
+    const chunks = [];
+    let rem = amount;
+    const arr = deposits[i];
+
+    for (let id = arr.length - 1; id >= 0 && rem > 0.0001; id--) {
+      const h = Math.min(rem, arr[id]);
+      if (h <= 0) continue;
+      chunks.push({ id, h });
+      arr[id] -= h;
+      rem -= h;
+    }
+
+    if (rem > 0.0001 && allowBaseDig && isDiggableCell(i)) {
+      // Split large strokes exactly where one material gives way to the next.
+      let depth = excavated[i];
+      const bottom = Math.min(depth + rem, MAX_DEPTH);
+      while (depth < bottom) {
+        const id = depthToLayerId(depth);
+        const next = Math.min(bottom, LAYER_BOTTOM[id]);
+        chunks.push({ id, h: next - depth });
+        depth = next;
+      }
+      excavated[i] = depth;
+    }
+
+    syncCell(i);
+    return chunks;
+  }
+
+  // ============================================================================
+  // Animals
+  // ============================================================================
+  const selfAnimal = {
+    cx: 683,
+    footW: 64,
+    height: GROUND_Y - LINE_Y,
+    sink: 0,
+    blinkTimer: 2.4,
+    blinkPhase: 0,
+    satisfiedBlinkActive: false,
+    satisfiedBlinkProgress: 0
+  };
+
+  const leftRival = {
+    side: -1,
+    cx: 340,
+    footW: 72,
+    height: 264,
+    sink: 0,
+    targetSink: 0,
+    stabilized: false,
+    blinkTimer: 1.8,
+    blinkPhase: 0,
+    footCellStart: Math.floor((340 - 36) / CELL_W),
+    footCellEnd: Math.floor((340 + 36) / CELL_W) - 1
+  };
+
+  const rightRival = {
+    side: 1,
+    cx: 1026,
+    footW: 72,
+    height: 264,
+    sink: 0,
+    targetSink: 0,
+    stabilized: false,
+    blinkTimer: 2.9,
+    blinkPhase: 0,
+    footCellStart: Math.floor((1026 - 36) / CELL_W),
+    footCellEnd: Math.floor((1026 + 36) / CELL_W) - 1
+  };
+
+  // Each load lands in one of three overlapping fans, depending on the stroke.
+  function makeBank(cx, dir, radius) {
+    const fans = [-0.27, 0, 0.24].map(offset => {
+      const center = cx + radius * dir * offset;
+      const cells = [];
+      let sum = 0;
+      for (let i = Math.floor((cx - radius) / CELL_W); i * CELL_W < cx + radius; i++) {
+        const x = (i + 0.5) * CELL_W;
+        const u = (x - center) / radius;
+        const roughness = 1 + 0.075 * Math.sin(x / 9) + 0.032 * Math.cos(x / 3 + offset * 8);
+        const weight = Math.max(0, 1 - Math.abs(u) ** 1.4) ** 1.25 *
+          (1 - smoothstep(0.68, 1, Math.abs(x - cx) / radius)) * roughness;
+        cells.push({ i, weight });
+        sum += weight;
+      }
+      for (const cell of cells) cell.weight /= sum;
+      return { cx: center, radius, cells, loads: [0, 0, 0] };
+    });
+    return { cx, dir, radius, fans, work: 0, strokes: 0, marks: [] };
+  }
+
+  const pits = [leftRival, rightRival].map((animal, z) => ({
+    animal,
+    first: z === 0 ? LEFT_CELL_MIN : RIGHT_CELL_MIN,
+    last: z === 0 ? LEFT_CELL_MAX : RIGHT_CELL_MAX,
+    outer: makeBank(animal.cx + animal.side * 210, animal.side, 96),
+    inner: makeBank(animal.cx - animal.side * 164, -animal.side, 52),
+    lastDir: animal.side,
+    loose: 0,
+    clods: []
+  }));
+
+  function spreadLoads() {
+    for (const pit of pits) {
+      for (const bank of [pit.outer, pit.inner]) {
+        for (const fan of bank.fans) {
+          for (let id = 0; id < fan.loads.length; id++) {
+            const load = fan.loads[id];
+            if (!load) continue;
+            // Deep clods arrive in a narrow heap before slumping down the bank.
+            const crest = id > 0 && !pit.cascade ? load * 0.27 : 0;
+            if (crest) {
+              const peak = Math.floor(bank.cx / CELL_W);
+              for (let k = -2; k <= 2; k++) addDepositToCell(peak + k, id, crest * (3 - Math.abs(k)) / 9);
+            }
+            for (const cell of fan.cells) {
+              addDepositToCell(cell.i, id, cell.weight * (load - crest));
+            }
+            fan.loads[id] = 0;
+          }
+        }
+      }
+    }
+  }
+
+  // ============================================================================
+  // Particles Pool (Max 1000, strict volume conservation)
+  // ============================================================================
+  const particles = Array.from({ length: MAX_PARTICLES }, () => ({
+    active: false,
+    x: 0,
+    y: 0,
+    vx: 0,
+    vy: 0,
+    size: 3,
+    layerId: 0,
+    vol: 0,
+    isDust: false,
+    alpha: 1,
+    life: 0,
+    maxLife: 1,
+    originX: 0,
+    bank: null
+  }));
+  let particleCursor = 0;
+
+  function landParticle(p) {
+    if (p.bank) p.bank.loads[p.layerId] += p.vol;
+    else addDepositToCell(Math.floor(p.x / CELL_W), p.layerId, p.vol, p.originX);
+    p.vol = 0;
+    p.active = false;
+  }
+
+  function spawnSoilParticle(x, y, vx, vy, size, layerId, vol, isDust = false, bank = null) {
+    let p = null;
+    for (let step = 0; step < MAX_PARTICLES; step++) {
+      const idx = (particleCursor + step) % MAX_PARTICLES;
+      if (!particles[idx].active) {
+        p = particles[idx];
+        particleCursor = (idx + 1) % MAX_PARTICLES;
+        break;
+      }
+    }
+    if (!p) {
+      // Recycle oldest cursor slot; conserve its soil volume immediately
+      p = particles[particleCursor];
+      particleCursor = (particleCursor + 1) % MAX_PARTICLES;
+      if (p.active && p.vol > 0) landParticle(p);
+    }
+    p.active = true;
+    p.x = x;
+    p.y = y;
+    p.vx = vx;
+    p.vy = vy;
+    p.size = size;
+    p.layerId = layerId;
+    p.vol = vol;
+    p.isDust = isDust;
+    p.alpha = isDust ? 0.62 : 1.0;
+    p.life = 0;
+    p.maxLife = isDust ? (0.42 + Math.random() * 0.45) : 4.0;
+    p.originX = x;
+    p.bank = bank;
+    if (bank) {
+      p.originY = y;
+      p.landingX = bank.cx + (Math.random() - 0.5) * bank.radius * 0.94;
+      p.maxLife = 0.24 + Math.abs(p.landingX - x) / 1800 + Math.random() * 0.12;
+      p.arc = 46 + Math.random() * 55 + Math.max(0, y - GROUND_Y) * 0.55;
+    }
+  }
+
+  // ============================================================================
+  // Buried Stones (25 Left + 25 Right = 50 total)
+  // ============================================================================
+  const stones = [];
+
+  function initStones() {
+    stones.length = 0;
+    const zones = [
+      { minX: LEFT_ZONE_MIN_X + 16, maxX: LEFT_ZONE_MAX_X - 16, center: 340 },
+      { minX: RIGHT_ZONE_MIN_X + 16, maxX: RIGHT_ZONE_MAX_X - 16, center: 1026 }
+    ];
+    const palettes = [
+      [158, 151, 141],
+      [138, 134, 128],
+      [172, 161, 146],
+      [124, 122, 118],
+      [164, 150, 134]
+    ];
+    for (let z = 0; z < 2; z++) {
+      const zone = zones[z];
+      for (let k = 0; k < 25; k++) {
+        const depthBand = 10 + (k / 24) * (MAX_DEPTH - 22) + (Math.random() - 0.5) * 5;
+        const buriedDepth = clamp(depthBand, 10, MAX_DEPTH - 8);
+        const spread = (Math.random() - 0.5) * (zone.maxX - zone.minX);
+        const x = clamp(zone.center + spread, zone.minX, zone.maxX);
+        const diameter = 7 + Math.random() * 8.5;
+        stones.push({
+          state: 'buried', // 'buried' | 'active' | 'settled'
+          x,
+          y: GROUND_Y + buriedDepth,
+          buriedDepth,
+          vx: 0,
+          vy: 0,
+          r: diameter * 0.5,
+          aspect: 0.78 + Math.random() * 0.2,
+          angle: Math.random() * Math.PI * 2,
+          vAngle: 0,
+          color: palettes[k % palettes.length],
+          zoneSide: z === 0 ? -1 : 1,
+          roll: 0,
+          runout: 0,
+          restTime: 0
+        });
+      }
+    }
+  }
+
+  // ============================================================================
+  // Windborne Leaves (16 Airborne maintained, up to 80 Settled)
+  // ============================================================================
+  const airLeaves = [];
+  const settledLeaves = [];
+
+  const LEAF_COLORS = [
+    [212, 136, 58],  // amber
+    [198, 112, 45],  // deep amber
+    [224, 164, 74],  // golden leaf
+    [142, 168, 86],  // young green
+    [164, 184, 104]  // soft grass green
+  ];
+
+  function createAirLeaf(randomX = false) {
+    const lowGlider = Math.random() < 0.68;
+    return {
+      x: randomX ? Math.random() * W : -18 - Math.random() * 70,
+      y: lowGlider ? (GROUND_Y - 110 + Math.random() * 108) : (260 + Math.random() * 310),
+      vx: 45 + Math.random() * 35,
+      vy: 6 + Math.random() * 16,
+      size: 4.2 + Math.random() * 2.4,
+      angle: Math.random() * Math.PI * 2,
+      phase: Math.random() * Math.PI * 2,
+      phaseSpeed: 2.4 + Math.random() * 2.2,
+      color: LEAF_COLORS[Math.floor(Math.random() * LEAF_COLORS.length)],
+      lowGlider
+    };
+  }
+
+  function initLeaves() {
+    airLeaves.length = 0;
+    settledLeaves.length = 0;
+    for (let i = 0; i < AIR_LEAVES_COUNT; i++) {
+      airLeaves.push(createAirLeaf(true));
+    }
+  }
+
+  // ============================================================================
+  // Background Scenery (5 Clouds, 32 Grass Tufts, Center Tap Ripples)
+  // ============================================================================
+  const clouds = [];
+  const grassTufts = [];
+  const ripples = [];
+
+  function initScenery() {
+    clouds.length = 0;
+    const cloudSpecs = [
+      { x: 150, y: 118, s: 1.05, spd: 9.5 },
+      { x: 455, y: 192, s: 0.82, spd: 7.2 },
+      { x: 760, y: 96, s: 1.18, spd: 10.8 },
+      { x: 1045, y: 168, s: 0.90, spd: 8.1 },
+      { x: 1290, y: 125, s: 0.76, spd: 6.8 }
+    ];
+    for (let i = 0; i < CLOUD_COUNT; i++) {
+      clouds.push({ ...cloudSpecs[i], variant: i });
+    }
+
+    // Strictly 32 grass tufts in non-interfering positions (back of plaza & foreground)
+    grassTufts.length = 0;
+    const backPositions = [
+      [52, 622], [128, 636], [198, 616], [282, 625], [364, 614], [442, 628],
+      [525, 619], [608, 632], [695, 615], [776, 630], [858, 618], [942, 627],
+      [1024, 613], [1108, 626], [1182, 617], [1256, 634], [1322, 621], [86, 652]
+    ]; // 18 tufts
+    const frontPositions = [
+      [48, 742], [96, 828], [186, 868], [295, 845], [412, 885], [534, 836],
+      [656, 874], [784, 848], [902, 882], [1018, 842], [1142, 876], [1248, 832],
+      [1318, 748], [1288, 902]
+    ]; // 14 tufts -> 18 + 14 = 32 tufts
+    const allPos = backPositions.concat(frontPositions);
+    for (let i = 0; i < GRASS_COUNT; i++) {
+      const [gx, gy] = allPos[i];
+      const fore = gy > 720;
+      const blades = [];
+      const count = 3 + (i % 3);
+      for (let b = 0; b < count; b++) {
+        const frac = (b / (count - 1)) - 0.5;
+        blades.push({
+          lean: frac * (fore ? 13 : 9),
+          h: (fore ? 13 : 8.5) + ((i * 7 + b * 5) % 6),
+          tint: (b % 2 === 0) ? 0 : 1
+        });
+      }
+      grassTufts.push({
+        x: gx,
+        y: gy,
+        fore,
+        phase: i * 0.85,
+        blades
+      });
+    }
+  }
+
+  // ============================================================================
+  // Progression, Time Stages & Climax State
+  // ============================================================================
+  let elapsedTime = 0;
+  let introBreezeTimer = 0;
+
+  let climaxTriggered = false;
+  let climaxElapsed = 0;
+  let climaxFreezeActive = false;
+  let afterglowPlayed = false;
+  let afterglowWarmth = 0;
+
+  let resetIconAlpha = 0;
+  let isResetting = false;
+  let resetFade = 0;
+  let resetPhase = 0; // 0: none, 1: fade out, 2: fade in
+
+  const RESET_ICON_X = 1306;
+  const RESET_ICON_Y = 58;
+  const RESET_ICON_R = 22; // diameter 44px
+
+  function resetWorld(advance = false) {
+    activePointers.clear();
+    if (advance) {
+      archiveMounds();
+      round++;
+    } else {
+      round = 0;
+      bands.length = 0;
+      archivedVolume.fill(0);
+      collection.fill(0);
+      hops.fill(0);
+      gems.length = 0;
+    }
+    stage = rounds[round % rounds.length];
+    MAX_DEPTH = stage.depth;
+    LAYER_BOTTOM = [Math.round(MAX_DEPTH * 0.215), MAX_DEPTH / 2, MAX_DEPTH];
+    prizes.length = sparks.length = slides.length = 0;
+    earTime = 0;
+    arrival = advance ? 0 : 1;
+    const oldGold = getAtmosphere().gold;
+    dawn = advance ? oldGold : 0;
+    for (let i = 0; i < CELLS; i++) {
+      excavated[i] = 0;
+      deposits[i].fill(0);
+      syncCell(i);
+    }
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      particles[i].active = false;
+      particles[i].vol = 0;
+    }
+
+    for (const pit of pits) {
+      for (const bank of [pit.outer, pit.inner]) {
+        for (const fan of bank.fans) fan.loads.fill(0);
+        bank.work = bank.strokes = bank.marks.length = 0;
+        bank.slipped = 0;
+      }
+      pit.lastDir = pit.animal.side;
+      pit.animal.released = false;
+      pit.animal.flash = 0;
+      const n = pit.animal.side < 0 ? 0 : 1;
+      pit.animal.kind = stage.pair[n];
+      pit.animal.height = stage.heights[n];
+      pit.animal.shiver = 0;
+      pit.found = 0;
+      pit.pop = -1;
+      pit.cascade = false;
+      pit.rattle = 0;
+      pit.loose = 0;
+      pit.clods.length = 0;
+    }
+
+    selfAnimal.sink = 0;
+    selfAnimal.blinkTimer = 2.2;
+    selfAnimal.blinkPhase = 0;
+    selfAnimal.satisfiedBlinkActive = false;
+    selfAnimal.satisfiedBlinkProgress = 0;
+
+    leftRival.sink = 0;
+    leftRival.targetSink = 0;
+    leftRival.stabilized = false;
+    leftRival.blinkTimer = 1.6;
+    leftRival.blinkPhase = 0;
+
+    rightRival.sink = 0;
+    rightRival.targetSink = 0;
+    rightRival.stabilized = false;
+    rightRival.blinkTimer = 2.5;
+    rightRival.blinkPhase = 0;
+
+    ripples.length = 0;
+    initStones();
+    if (!advance) {
+      initLeaves();
+      initScenery();
+    } else settledLeaves.length = 0;
+
+    elapsedTime = 0;
+    introBreezeTimer = 0;
+    climaxTriggered = false;
+    climaxElapsed = 0;
+    climaxFreezeActive = false;
+    afterglowPlayed = false;
+    afterglowWarmth = 0;
+    resetIconAlpha = advance ? 0.75 : 0;
+
+    Sound.setSilence(false);
+  }
+
+  // ============================================================================
+  // Excavation, Angle of Repose & Interaction Logic
+  // ============================================================================
+  const SWITCH_TIME = 3.85;
+  const collection = Array(7).fill(0);
+  const hops = Array(7).fill(0);
+  const prizes = [], gems = [], sparks = [], slides = [];
+  let arrival = 1, dawn = 0, earTime = 0;
+
+  function changingPair() {
+    return arrival < 0.55 || climaxElapsed > SWITCH_TIME - 0.48;
+  }
+
+  function centerHit(x, y) {
+    return x >= PROT_MIN_X && x <= PROT_MAX_X && y >= LINE_Y - 30 && y <= GROUND_Y + 95;
+  }
+
+  function knockCenter(x) {
+    if (earTime > 0.43) return;
+    earTime = 0.55;
+    Sound.playSolidKnock();
+    ripples.push({x: clamp(x, PROT_MIN_X + 24, PROT_MAX_X - 24), y: GROUND_Y + 2, progress: 0});
+  }
+
+  function plugX(pit) { return pit.animal.cx + pit.animal.side * 69; }
+  function hasPlug(pit) {
+    return pit.pop < 0 && pit.animal.targetSink > (pit.animal.height - selfAnimal.height) * 0.16;
+  }
+  function popPlug(pit) {
+    if (pit.pop >= 0 || pit.animal.released) return;
+    pit.pop = 0;
+    Chimes.pop();
+    const threshold = pit.animal.height - selfAnimal.height;
+    releaseFloor(pit, threshold * 0.88);
+    spawnSecondaryDust(plugX(pit), GROUND_Y, 16);
+  }
+
+  function slotX(id) { return 70 + id * 61; }
+  function slotY(id) { return 77 + Math.sin(id * Math.PI / 6) * 6; }
+
+  function revealFinds(pit, depth, crossing) {
+    const sequence = stage.finds[pit.animal.side < 0 ? 0 : 1];
+    // The two feet expose the same stratum at different points in their strokes.
+    while (pit.found < sequence.length && depth >= crossing * [0.27,0.94][pit.found]) {
+      const id = sequence[pit.found++];
+      const x = pit.animal.cx - pit.animal.side * 66;
+      prizes.push({id, x, y: GROUND_Y + 4, age: -0.17 * (pit.found - 1)});
+      collection[id]++;
+    }
+  }
+
+  function glints(x, y, n) {
+    for (let i = 0; i < n; i++) {
+      const a = Math.PI * 2 * (i + Math.random() * 0.54) / n;
+      sparks.push({x, y, dx: Math.cos(a), dy: Math.sin(a), t: 0, size: 3 + Math.random() * 6});
+    }
+    if (sparks.length > 96) sparks.splice(0, sparks.length - 96);
+  }
+
+  function playTreasure(x, y) {
+    for (let id = 0; id < collection.length; id++) {
+      if (collection[id] && Math.hypot(x - slotX(id), y - slotY(id)) < 31) {
+        hops[id] = 0.58;
+        glints(slotX(id), slotY(id), 9);
+        Chimes.note(id);
+        return true;
+      }
+    }
+    const gem = gems.find(g => g.t >= 1 && Math.hypot(g.x - x, g.y - y) < 32);
+    if (!gem) return false;
+    let delay = 0;
+    for (const g of [gem, ...gems.filter(g => g !== gem && g.bank === gem.bank && g.t >= 1)]) {
+      g.t = -delay;
+      g.replay = true;
+      g.note = 0;
+      delay += 0.115;
+    }
+    return true;
+  }
+
+  // A small crest fails above the angle of repose. The stones follow
+  // its actual changing surface, then bounce to rest at the foot.
+  function startCascade(pit, bank) {
+    if (pit.rattle > 0) return;
+    pit.rattle = 1.25;
+    const side = bank.dir;
+    // Visible grains trace the same moving slope as the displaced material.
+    for (let i = 0; i < 36; i++) {
+      slides.push({bank, t: -Math.random() * 0.42, dir: i%4 ? side : -side,
+        speed: 0.85 + Math.random() * 0.7, size: 1.5 + Math.random() * 3.2,
+        color: i%3 ? stage.soil[2] : stage.soil[1]});
+    }
+    for (let n = 0; n < 3; n++) {
+      let gem = gems.find(g => g.bank === bank && g.index === n);
+      if (!gem) {
+        gem = {bank, index: n};
+        gems.push(gem);
+      }
+      const end = bank.cx + side * (n - 1) * (bank.radius > 60 ? 36 : 29);
+      Object.assign(gem, {x: bank.cx, y: GROUND_Y, end, t: -n * 0.19,
+        replay: false, note: 0, color: (round + n + (side < 0 ? 2 : 0)) % 5});
+    }
+    spawnSecondaryDust(bank.cx, visibleSoilY(bank.cx), 10);
+  }
+
+  function updateExtras(dt, realDt) {
+    if (climaxFreezeActive) return;
+    arrival = Math.min(1, arrival + realDt / 0.56);
+    earTime = Math.max(0, earTime - dt);
+    for (const pit of pits) {
+      pit.rattle = Math.max(0, pit.rattle - dt);
+      if (pit.pop >= 0) pit.pop += dt;
+      if (pit.pop >= 0 && !pit.cascade && Math.max(pit.outer.slipped, pit.inner.slipped) > 6) {
+        startCascade(pit, pit.outer.slipped > pit.inner.slipped ? pit.outer : pit.inner);
+        pit.cascade = true;
+      }
+      pit.outer.slipped = pit.inner.slipped = 0;
+    }
+    for (let i = slides.length-1; i >= 0; i--) {
+      slides[i].t += dt * slides[i].speed;
+      if (slides[i].t >= 1) slides.splice(i,1);
+    }
+    for (const g of gems) {
+      if (g.t >= 1) continue;
+      g.t = Math.min(1, g.t + dt / (g.replay ? 0.72 : 1.02));
+      if (g.t < 0) continue;
+      const t = g.t, s = g.bank.dir;
+      const u = smoothstep(0.03, 0.85, t);
+      const shoulder = g.bank.cx + s * g.bank.radius * 0.78;
+      const base = GROUND_Y + 45 + g.index * 13;
+      if (!g.note && t >= (g.replay ? 0.02 : 0.46)) {
+        Chimes.note(g.index + (g.replay ? 3 : 0));
+        glints(g.x, g.y, 4);
+        g.note = 1;
+      }
+      if (g.replay) {
+        g.x = g.end + Math.sin(t * 6.28) * 8;
+        g.y = base - 68 * Math.sin(t * Math.PI);
+      } else {
+        g.x = lerp(lerp(g.bank.cx, shoulder, u), g.end, smoothstep(0.52, 1, t));
+        const track = lerp(visibleSoilY(g.x) - 11, base, smoothstep(0.35, 0.86, t));
+        g.y = track - 24 * (1 - t) * Math.abs(Math.sin(t * 3 * Math.PI));
+      }
+      if (t === 1) { g.x = g.end; g.y = base; }
+    }
+    for (let i = 0; i < hops.length; i++) hops[i] = Math.max(0, hops[i] - dt);
+    for (let i = prizes.length - 1; i >= 0; i--) {
+      const p = prizes[i];
+      p.age += dt;
+      if (p.age >= 1.24) {
+        hops[p.id] = 0.48;
+        glints(slotX(p.id), slotY(p.id), 10);
+        Chimes.note(p.id + 1);
+        prizes.splice(i, 1);
+      }
+    }
+    for (let i = sparks.length - 1; i >= 0; i--) {
+      sparks[i].t += dt / 0.5;
+      if (sparks[i].t > 1) sparks.splice(i, 1);
+    }
+  }
+
+  function getWindStrength() {
+    const s2 = smoothstep(15, 25, elapsedTime);
+    const s3 = smoothstep(35, 48, elapsedTime);
+    return 0.35 + s2 * 0.55 + s3 * 0.25;
+  }
+
+  // Sample the swept path, even when a fast swipe produces just one event.
+  function excavateByDrag(x0, y0, x1, y1, dt, pointer) {
+    if (climaxFreezeActive || isResetting || changingPair()) return;
+    const dx = x1 - x0, dy = y1 - y0;
+    const distance = Math.hypot(dx, dy * 0.82);
+    const steps = Math.ceil(distance / 10);
+    const speed = clamp(distance / dt, 0, 2600);
+    for (let k = 0; k < steps; k++) {
+      const t = (k + 0.5) / steps;
+      const x = lerp(x0, x1, t), y = lerp(y0, y1, t);
+      if (centerHit(x, y)) {
+        if (!pointer.knocked) knockCenter(x);
+        pointer.knocked = true;
+        continue;
+      }
+      pointer.knocked = false;
+      const dir = Math.abs(dx) > Math.abs(dy) * 0.3 ? Math.sign(dx) : x < W / 2 ? -1 : 1;
+      digSample(x, y, dir * distance / steps, speed, pointer);
+    }
+  }
+
+  function digSample(px, py, dx, dragSpeed, pointer) {
+    if (px < 0 || px >= W || (px >= PROT_MIN_X && px <= PROT_MAX_X)) return;
+    const cCenter = clamp(Math.floor(px / CELL_W), 4, CELLS - 5);
+    const localSurfY = surfaceY[cCenter];
+    if (py < Math.min(GROUND_Y - 95, localSurfY - 75) || py > ledge(px)) return;
+    const dir = Math.sign(dx);
+    const pit = pits[px < W / 2 ? 0 : 1];
+    const digging = isDiggableCell(cCenter);
+    const extractedByLayer = [0, 0, 0];
+    let totalExtracted = 0;
+
+    // A pass under the paws cuts a broad floor with sloping shoulders.
+    // Contact near the rim has less leverage than contact under the feet.
+    const center = pit.animal.cx;
+    const travel = Math.abs(dx) * (1 - smoothstep(20, 100, Math.abs(px - center)));
+    const first = digging ? pit.first : Math.max(4, cCenter - 14);
+    const last = digging ? pit.last : Math.min(CELLS - 5, cCenter + 14);
+    for (let ci = first; ci <= last; ci++) {
+      const x = (ci + 0.5) * CELL_W;
+      let want;
+      if (digging) {
+        const profile = 1 - smoothstep(50, 110, Math.abs(x - center));
+        const reach = 1 - 0.32 * smoothstep(22, 120, Math.abs(px - x));
+        want = Math.min(stage.rate * travel * profile * reach,
+                        MAX_DEPTH * Math.sqrt(profile) + elevation[ci]);
+      } else {
+        // An off-rim swipe only brushes loose soil, never the underlying plaza.
+        if (isDiggableCell(ci) || depositSum[ci] < 0.2) continue;
+        want = Math.abs(dx) * 0.07 * (1 - smoothstep(0, 29, Math.abs(px - x)));
+      }
+      if (want <= 0) continue;
+      for (const chunk of extractSoilFromCell(ci, want, digging)) {
+        extractedByLayer[chunk.id] += chunk.h;
+        totalExtracted += chunk.h;
+      }
+    }
+
+    // Also nudge any loose stones sitting in the hole under the finger
+    for (let s = 0; s < stones.length; s++) {
+      const st = stones[s];
+      if (st.state !== 'buried' && !st.flight) {
+        if (Math.abs(st.x - px) < 34 && Math.abs(st.y - py) < 28) {
+          st.state = 'active';
+          st.restTime = 0;
+          st.vx = clamp(st.vx + dir * clamp(dragSpeed * 0.14, 55, 240), -300, 300);
+          st.vy = Math.min(st.vy, -55 - Math.random() * 65);
+        }
+      }
+    }
+
+    // Also rustle settled leaves if swept directly
+    for (let l = settledLeaves.length - 1; l >= 0; l--) {
+      const lf = settledLeaves[l];
+      if (Math.abs(lf.x - px) < 26) {
+        settledLeaves.splice(l, 1);
+      }
+    }
+
+    if (totalExtracted <= 0.001) {
+      // At max depth bottom, light dry brush feedback without creating volume
+      if (isDiggableCell(cCenter) && excavated[cCenter] >= MAX_DEPTH - 0.5) {
+        Sound.setDigFeedback(clamp(dragSpeed / 1400, 0.1, 0.45));
+        for (let k = 0; k < 3; k++) {
+          spawnSoilParticle(
+            px + (Math.random() - 0.5) * 18,
+            visibleSoilY(px) - 2,
+            dir * (60 + Math.random() * 110),
+            -45 - Math.random() * 75,
+            2 + Math.random() * 1.5,
+            2,
+            0,
+            true
+          );
+        }
+      }
+      return;
+    }
+
+    Sound.setDigFeedback(clamp(dragSpeed / 950, 0.2, 1.35));
+
+    // Record a pass only when it actually moves earth. A reversal starts
+    // a fresh groove, regardless of the pointer event sampling frequency.
+    const forward = dir === pit.animal.side ? pit.outer : pit.inner;
+    if (digging) {
+      pit.lastDir = dir;
+      if (pointer.bank !== forward) {
+        pointer.bank = forward;
+        forward.strokes++;
+        const seed = forward.cx + forward.strokes * 29;
+        pointer.mark = {
+          seed, amount: 0, spread: clamp(py - GROUND_Y, -18, 72),
+          fan: Math.min(2, Math.floor(grain(seed + 24) * 2.45 + dragSpeed / 3000))
+        };
+        forward.marks.push(pointer.mark);
+        if (forward.marks.length > 14) forward.marks.shift();
+      }
+      pointer.mark.amount += totalExtracted;
+      forward.work += totalExtracted;
+    }
+    const outerFraction = forward === pit.outer ? 0.94 : 0.21;
+    for (let id = 0; id < extractedByLayer.length; id++) {
+      const amount = extractedByLayer[id];
+      if (!amount) continue;
+      if (digging) scatterClods(pit, px, localSurfY, id, amount, dir);
+      const banks = digging ? [pit.outer, pit.inner] : [null];
+      for (const bank of banks) {
+        const load = amount * (!bank ? 1 : bank === pit.outer ? outerFraction : 1 - outerFraction);
+        const count = clamp(Math.ceil(load / 19), 1, 10);
+        for (let k = 0; k < count; k++) {
+          const x = clamp(px + (Math.random() - 0.5) * 26, 10, W - 10);
+          const y = visibleSoilY(x) - 2;
+          const fan = bank && bank.fans[bank === forward ? pointer.mark.fan : 0];
+          spawnSoilParticle(x, y, dir * (60 + Math.random() * 100), -90 - Math.random() * 60,
+            3 + Math.random() * 4, id, load / count, false, fan);
+        }
+      }
+    }
+
+    // Wind-carried fine dust plume (stronger in Stage 2 & 3, 0 volume)
+    const windStr = getWindStrength();
+    const dustCount = windStr > 0.6 ? 4 : 2;
+    for (let d = 0; d < dustCount; d++) {
+      spawnSoilParticle(
+        px + (Math.random() - 0.5) * 22,
+        visibleSoilY(px) - 3 - Math.random() * 6,
+        dir * (40 + Math.random() * 65) + windStr * 135,
+        -35 - Math.random() * 55,
+        1.8 + Math.random() * 2.0,
+        0,
+        0,
+        true
+      );
+    }
+  }
+
+  // At the crossing the last shelf under the feet gives way. Cut the
+  // actual floor, returning the displaced soil to the sides already used.
+  function releaseFloor(pit, floor = MAX_DEPTH) {
+    if (floor === MAX_DEPTH) pit.animal.released = true;
+    const loose = [0, 0, 0];
+    for (let i = pit.first; i <= pit.last; i++) {
+      const offset = Math.abs((i + 0.5) * CELL_W - pit.animal.cx);
+      const depth = floor * (1 - smoothstep(45, 110, offset));
+      for (const chunk of extractSoilFromCell(i, depth + elevation[i], true)) {
+        loose[chunk.id] += chunk.h;
+      }
+    }
+    const total = pit.outer.work + pit.inner.work;
+    const bias = total ? pit.outer.work / total : 0.5;
+    for (const bank of [pit.outer, pit.inner]) {
+      const share = bank === pit.outer ? 0.08 + bias * 0.84 : 0.92 - bias * 0.84;
+      const x = pit.animal.cx + bank.dir * 76;
+      for (let id = 0; id < loose.length; id++) {
+        if (!loose[id]) continue;
+        const count = Math.ceil(loose[id] * share / 65);
+        for (let k = 0; k < count; k++) {
+          spawnSoilParticle(x + Math.random() * 15, GROUND_Y + 8, 0, 0, 3 + Math.random() * 4,
+            id, loose[id] * share / count, false, bank.fans[k % 3]);
+        }
+      }
+    }
+  }
+
+  // Flecks thrown toward the viewer settle in fans around the hole. Their
+  // positions persist until reset and their colors follow the exposed soil.
+  function scatterClods(pit, px, py, id, amount, dir) {
+    pit.loose += amount;
+    while (pit.loose >= 74 && pit.clods.length < 105) {
+      pit.loose -= 74;
+      const side = Math.random() < 0.93 ? dir : -dir;
+      const reach = Math.random();
+      const spread = side === pit.animal.side ? 290 : 205;
+      const offset = lerp(26, spread, Math.sqrt(Math.random()));
+      const distance = (1 - reach * reach) * (0.48 + id * 0.26);
+      pit.clods.push({
+        startX: px, startY: Math.min(py, GROUND_Y + 12), id, t: 0,
+        x: pit.animal.cx + side * offset,
+        y: GROUND_Y + 14 + 25 * (1 - smoothstep(28, 114, offset)) + distance * 104,
+        size: 1.6 + Math.random() ** 2 * 5.8,
+        angle: (Math.random() - 0.5) * 0.9,
+        duration: 0.32 + Math.random() * 0.29
+      });
+    }
+  }
+
+  function handleTap(px, py) {
+    if (isResetting) return;
+
+    // 1. Check reset icon tap
+    if (resetIconAlpha > 0.35) {
+      const distReset = Math.hypot(px - RESET_ICON_X, py - RESET_ICON_Y);
+      if (distReset <= RESET_ICON_R + 12) {
+        isResetting = true;
+        resetPhase = 1;
+        return;
+      }
+    }
+
+    if (climaxFreezeActive || changingPair()) return;
+    if (playTreasure(px, py)) return;
+    for (const pit of pits) {
+      if (hasPlug(pit) && Math.hypot(px - plugX(pit), py - (GROUND_Y - 4)) < 44) {
+        popPlug(pit);
+        return;
+      }
+    }
+
+    // 2. Check center self & protected zone tap
+    if (centerHit(px, py)) {
+      knockCenter(px);
+      return;
+    }
+
+    const ci = clamp(Math.floor(px / CELL_W), 5, CELLS - 6);
+    const localY = surfaceY[ci];
+    const onBank = elevation[ci] > 6 && py >= localY - 24 && py <= GROUND_Y + 25;
+    if (!onBank && Math.abs(py - localY) > 95 && !(py >= 430 && py <= GROUND_Y + 85 && isDiggableCell(ci))) {
+      return;
+    }
+
+    // 3. Tap on accumulated soil mound: top crumbles slightly toward base
+    if (!isDiggableCell(ci) && elevation[ci] > 6 && !isProtectedCell(ci)) {
+      const pit = pits[px < W / 2 ? 0 : 1];
+      startCascade(pit, Math.abs(px - W / 2) > 400 ? pit.outer : pit.inner);
+    }
+    if (depositSum[ci] > 2.2 && !isProtectedCell(ci)) {
+      Sound.playTapSand();
+      let crumbled = 0;
+      const chunksList = [];
+      for (let off = -6; off <= 6; off++) {
+        const idx = ci + off;
+        if (idx < 4 || idx >= CELLS - 4 || isProtectedCell(idx)) continue;
+        const w = 1 - Math.abs(off) / 7;
+        const take = Math.min(depositSum[idx] * 0.35, 2.2 * w);
+        if (take > 0.05) {
+          const ch = extractSoilFromCell(idx, take, false);
+          for (const c of ch) {
+            chunksList.push(c);
+            crumbled += c.h;
+          }
+        }
+      }
+      if (crumbled > 0.01) {
+        const count = 10;
+        const perVol = crumbled / count;
+        const dominantId = chunksList.length > 0 ? chunksList[0].id : 0;
+        for (let k = 0; k < count; k++) {
+          const side = (k % 2 === 0 ? -1 : 1);
+          spawnSoilParticle(
+            px + (Math.random() - 0.5) * 14,
+            localY - 2,
+            side * (45 + Math.random() * 85),
+            -65 - Math.random() * 65,
+            2.2 + Math.random() * 2.2,
+            chunksList[k % chunksList.length]?.id ?? dominantId,
+            perVol,
+            false
+          );
+        }
+      }
+      return;
+    }
+
+    // 4. Tap on either rival's foot zone: loosen surface (~1.5px shallow dip, ~10 particles hop)
+    if (isDiggableCell(ci)) {
+      Sound.playTapSand();
+      let loosened = 0;
+      let layerSample = 0;
+      for (let off = -5; off <= 5; off++) {
+        const idx = ci + off;
+        if (!isDiggableCell(idx)) continue;
+        const w = Math.cos((off / 6) * (Math.PI * 0.5));
+        const depthTake = 1.55 * w;
+        const ch = extractSoilFromCell(idx, depthTake, true);
+        for (const c of ch) {
+          loosened += c.h;
+          layerSample = c.id;
+        }
+      }
+      if (loosened > 0.01) {
+        const count = 10;
+        const perVol = loosened / count;
+        const centerRef = px < 683 ? 340 : 1026;
+        const outDir = px >= centerRef ? 1 : -1;
+        for (let k = 0; k < count; k++) {
+          const spreadDir = (Math.random() < 0.7 ? outDir : -outDir);
+          spawnSoilParticle(
+            px + (Math.random() - 0.5) * 16,
+            surfaceY[ci] - 1,
+            spreadDir * (38 + Math.random() * 78),
+            -75 - Math.random() * 70,
+            2.2 + Math.random() * 2.2,
+            layerSample,
+            perVol,
+            false
+          );
+        }
+      }
+    }
+  }
+
+  // Angle of Repose cascading landslide (threshold: 3.2px per 2px cell)
+  let flipScan = false;
+  function updateAngleOfRepose(timeScale) {
+    if (timeScale < 0.05) return;
+    let totalMoved = 0;
+    const passes = 4;
+
+    for (let pass = 0; pass < passes; pass++) {
+      flipScan = !flipScan;
+      const start = flipScan ? 4 : CELLS - 5;
+      const end = flipScan ? CELLS - 4 : 3;
+      const step = flipScan ? 1 : -1;
+
+      for (let i = start; i !== end; i += step) {
+        const j = i + step;
+        if (isProtectedCell(i) || isProtectedCell(j)) continue;
+        // The packed lip separates the bank from the exposed cut.
+        if (!isDiggableCell(i) && isDiggableCell(j)) continue;
+
+        // The volume of the loose cap, before visual compression, still
+        // determines its stability on top of many compacted rounds.
+        const cut = isDiggableCell(i);
+        const diff = cut ? elevation[i] - elevation[j] : looseSurface[i] - looseSurface[j];
+        const limit = cut ? REPOSE_THRESHOLD : 1.95;
+        if (diff > limit) {
+          // Determine how much soil can slide from high cell i to low cell j
+          let wantMove = (diff - limit) * 0.34;
+
+          const canBaseCollapse = isDiggableCell(i) && isDiggableCell(j);
+          if (!canBaseCollapse) {
+            wantMove = Math.min(wantMove * bankWidth(i), depositSum[i]);
+          }
+          if (wantMove <= 0.001) continue;
+
+          const chunks = extractSoilFromCell(i, wantMove, canBaseCollapse);
+          for (let k = 0; k < chunks.length; k++) {
+            addDepositToCell(j, chunks[k].id, chunks[k].h);
+            totalMoved += chunks[k].h;
+            if (!cut) {
+              const pit = pits[i < CELLS / 2 ? 0 : 1];
+              const bank = i < LEFT_CELL_MIN || i > RIGHT_CELL_MAX ? pit.outer : pit.inner;
+              bank.slipped += chunks[k].h;
+            }
+          }
+        }
+      }
+    }
+
+    if (totalMoved > 0.08) {
+      Sound.setSlideFeedback(totalMoved);
+    }
+  }
+
+  // ============================================================================
+  // Pointer Events (Unified Touch / Mouse / Pen for iPad Pro)
+  // ============================================================================
+  const activePointers = new Map();
+
+  function clientToLogical(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    return {
+      x: (clientX - rect.left) * (W / rect.width),
+      y: (clientY - rect.top) * (H / rect.height)
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    e.preventDefault();
+    Sound.init();
+    Chimes.init();
+    if (e.isTrusted) canvas.setPointerCapture(e.pointerId);
+    const pt = clientToLogical(e.clientX, e.clientY);
+    const knocked = !climaxFreezeActive && !isResetting && !changingPair() && centerHit(pt.x, pt.y);
+    if (knocked) knockCenter(pt.x);
+    activePointers.set(e.pointerId, {
+      knocked,
+      startX: pt.x,
+      startY: pt.y,
+      prevX: pt.x,
+      prevY: pt.y,
+      movedDist: 0,
+      downTime: performance.now(),
+      lastMoveTime: performance.now()
+    });
+  });
+
+  function movePointer(e) {
+    e.preventDefault();
+    const pData = activePointers.get(e.pointerId);
+    if (!pData) return;
+    const pt = clientToLogical(e.clientX, e.clientY);
+    const now = performance.now();
+    const dt = Math.max((now - pData.lastMoveTime) / 1000, 0.004);
+    const dx = pt.x - pData.prevX;
+    const dy = pt.y - pData.prevY;
+    pData.movedDist += Math.hypot(dx, dy);
+
+    excavateByDrag(pData.prevX, pData.prevY, pt.x, pt.y, dt, pData);
+
+    pData.prevX = pt.x;
+    pData.prevY = pt.y;
+    pData.lastMoveTime = now;
+  }
+  canvas.addEventListener('pointermove', movePointer);
+
+  function onPointerEnd(e, isCancel) {
+    e.preventDefault();
+    const pData = activePointers.get(e.pointerId);
+    if (!pData) return;
+    if (!isCancel) movePointer(e);
+    activePointers.delete(e.pointerId);
+    if (!isCancel) {
+      const heldMs = performance.now() - pData.downTime;
+      if (!pData.knocked && pData.movedDist < 11 && heldMs < 380) {
+        const pt = clientToLogical(e.clientX, e.clientY);
+        handleTap(pt.x, pt.y);
+      }
+    }
+  }
+
+  canvas.addEventListener('pointerup', (e) => onPointerEnd(e, false));
+  canvas.addEventListener('pointercancel', (e) => onPointerEnd(e, true));
+
+  // ============================================================================
+  // Simulation Step
+  // ============================================================================
+  function spawnSecondaryDust(x, y, count) {
+    const windStr = getWindStrength();
+    for (let i = 0; i < count; i++) {
+      spawnSoilParticle(
+        x + (Math.random() - 0.5) * 6,
+        y - 1,
+        (Math.random() - 0.5) * 58 + windStr * 45,
+        -26 - Math.random() * 42,
+        1.8 + Math.random() * 1.6,
+        0,
+        0,
+        true
+      );
+    }
+  }
+
+  function updateIntroBreeze(dt) {
+    // First 2.0 seconds only: subtle sand grains rustle at both rivals' feet
+    if (elapsedTime > 2.0) return;
+    introBreezeTimer += dt;
+    if (introBreezeTimer >= 0.085) {
+      introBreezeTimer = 0;
+      const targets = [leftRival.cx, rightRival.cx];
+      for (let t = 0; t < 2; t++) {
+        const baseX = targets[t] + (Math.random() - 0.5) * 64;
+        const ci = Math.floor(baseX / CELL_W);
+        if (excavated[ci] < 1.0) {
+          for (let k = 0; k < 2; k++) {
+            spawnSoilParticle(
+              baseX + (Math.random() - 0.5) * 8,
+              GROUND_Y - 1,
+              32 + Math.random() * 42,
+              -14 - Math.random() * 20,
+              2.0 + Math.random() * 1.4,
+              0,
+              0,
+              true
+            );
+          }
+        }
+      }
+    }
+  }
+
+  function updateParticles(dt) {
+    const windStr = getWindStrength();
+    const windAccel = windStr * (85 + smoothstep(15, 35, elapsedTime) * 110);
+
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const p = particles[i];
+      if (!p.active) continue;
+
+      p.life += dt;
+      if (p.isDust) {
+        p.vx += (windAccel * 1.4 - p.vx * 1.8) * dt;
+        p.vy += 160 * dt;
+        p.x += p.vx * dt;
+        p.y += p.vy * dt;
+        p.alpha = 0.58 * (1 - p.life / p.maxLife);
+        if (p.life >= p.maxLife || p.x < -20 || p.x > W + 20) {
+          p.active = false;
+        }
+        continue;
+      }
+
+      // Aim at the growing surface so even a slow stroke clears the hole.
+      if (p.bank) {
+        const t = Math.min(1, p.life / p.maxLife);
+        const landingY = surfaceY[Math.floor(p.landingX / CELL_W)];
+        p.x = lerp(p.originX, p.landingX, t);
+        p.y = lerp(p.originY, landingY, t) - 4 * p.arc * t * (1 - t);
+        if (t === 1) landParticle(p);
+        continue;
+      }
+
+      // Loose grains from taps and brushed mounds
+      p.vx += windAccel * 0.28 * dt;
+      p.vy += 860 * dt;
+      let nextX = p.x + p.vx * dt;
+      let nextY = p.y + p.vy * dt;
+
+      // Invisible boundary before center protected zone (563px ~ 803px)
+      if (nextX > PROT_MIN_X - 2 && nextX < PROT_MAX_X + 2) {
+        const midProt = (PROT_MIN_X + PROT_MAX_X) * 0.5;
+        if (p.originX <= midProt) {
+          nextX = PROT_MIN_X - 3;
+          p.vx = -Math.abs(p.vx) * 0.25;
+        } else {
+          nextX = PROT_MAX_X + 3;
+          p.vx = Math.abs(p.vx) * 0.25;
+        }
+      }
+
+      // Keep inside screen horizontal bounds so 100% of excavated volume stays in plaza
+      if (nextX < 8) {
+        nextX = 8;
+        p.vx = Math.abs(p.vx) * 0.3;
+      } else if (nextX > W - 8) {
+        nextX = W - 8;
+        p.vx = -Math.abs(p.vx) * 0.3;
+      }
+
+      p.x = nextX;
+      p.y = nextY;
+
+      const ci = clampLandingCell(Math.floor(p.x / CELL_W), p.originX);
+      const groundH = surfaceY[ci];
+
+      if ((p.vy > 0 && p.y >= groundH) || p.life > p.maxLife) landParticle(p);
+    }
+    spreadLoads();
+    for (const pit of pits) {
+      for (const clod of pit.clods) clod.t = Math.min(1, clod.t + dt / clod.duration);
+    }
+  }
+
+  function updateStones(dt) {
+    // Keep contact impulses small even on slow frames.
+    const steps = Math.ceil(dt * 100);
+    for (let i = 0; i < steps; i++) stepStones(dt / steps);
+  }
+
+  // Gravel can roll down the near face as well as down either shoulder.
+  // Project its own track onto the bank, then onto the ground in front.
+  function stoneFloor(st, i) {
+    const top = isDiggableCell(i) ? rimY(i, true) : surfaceY[i];
+    return lerp(top, GROUND_Y + st.runout, smoothstep(0, 1, st.roll));
+  }
+
+  function stepStones(dt) {
+    // 1. Check buried stones exposure & roll physics
+    for (let i = 0; i < stones.length; i++) {
+      const st = stones[i];
+      const ci = clamp(Math.floor(st.x / CELL_W), 4, CELLS - 5);
+
+      if (st.state === 'buried') {
+        const curDepth = surfaceY[ci] - GROUND_Y;
+        if (curDepth >= st.buriedDepth - 1.5) {
+          st.state = 'active';
+          st.y = rimY(ci, true) - st.r;
+          const pit = pits[st.zoneSide < 0 ? 0 : 1];
+          // Stones uncovered by the final collapse follow the accumulated
+          // strokes. Earlier stones follow the stroke that freed them.
+          const total = pit.outer.work + pit.inner.work;
+          const outward = pit.animal.released && total ? pit.outer.work / total :
+            Number(pit.lastDir === st.zoneSide);
+          const bank = Math.random() < 0.08 + 0.84 * outward ? pit.outer : pit.inner;
+          const slopeDir = Math.random() < 0.57 ? bank.dir : -bank.dir;
+          st.rollDuration = 0.42 + Math.random() * 0.46;
+          st.runout = 25 + Math.random() ** 1.6 * 58;
+          st.drift = slopeDir * (16 + Math.random() * 63);
+          st.flight = {
+            x: st.x, y: st.y, t: 0,
+            endX: bank.cx + slopeDir * bank.radius * (0.09 + Math.random() * 0.6),
+            duration: 0.48 + Math.random() * 0.19,
+            arc: 58 + Math.random() * 30
+          };
+          st.restTime = 0;
+          Sound.playStoneClick(st.r, 150);
+          spawnSecondaryDust(st.x, st.y + st.r, 4 + Math.floor(Math.random() * 3));
+        }
+        continue;
+      }
+
+      if (st.flight) {
+        const f = st.flight;
+        const t = f.t = Math.min(1, f.t + dt / f.duration);
+        const endY = surfaceY[Math.floor(f.endX / CELL_W)] - st.r;
+        st.x = lerp(f.x, f.endX, t);
+        st.y = lerp(f.y, endY, t) - f.arc * 4 * t * (1 - t);
+        st.angle += Math.sign(f.endX - f.x) * dt * 10;
+        if (t < 1) continue;
+        st.vx = st.drift;
+        st.vy = (endY - f.y + 4 * f.arc) / f.duration * 0.4;
+        st.flight = null;
+      }
+
+      // A stone may be supported by other stones.
+      if (st.state === 'settled') {
+        if (Math.abs(st.restSurface - stoneFloor(st, ci)) < 1.8) continue;
+        st.state = 'active';
+        st.restTime = 0;
+      }
+      if (!st.restTime) {
+        st.restX = st.x;
+        st.restY = st.y;
+      }
+
+      // Active physics
+      st.roll = Math.min(1, st.roll + dt / st.rollDuration);
+      st.vy += 780 * dt;
+      st.x += st.vx * dt;
+      st.y += st.vy * dt;
+
+      // Protected zone & screen boundaries
+      if (st.x + st.r > PROT_MIN_X && st.x - st.r < PROT_MAX_X) {
+        const midProt = (PROT_MIN_X + PROT_MAX_X) * 0.5;
+        if (st.x < midProt) {
+          st.x = PROT_MIN_X - st.r - 1;
+          st.vx = -Math.abs(st.vx) * 0.4;
+        } else {
+          st.x = PROT_MAX_X + st.r + 1;
+          st.vx = Math.abs(st.vx) * 0.4;
+        }
+      }
+      if (st.x - st.r < 12) {
+        st.x = 12 + st.r;
+        st.vx = Math.abs(st.vx) * 0.4;
+      } else if (st.x + st.r > W - 12) {
+        st.x = W - 12 - st.r;
+        st.vx = -Math.abs(st.vx) * 0.4;
+      }
+
+      const nci = clamp(Math.floor(st.x / CELL_W), 3, CELLS - 4);
+      const surfY = stoneFloor(st, nci);
+      if (st.y + st.r >= surfY) {
+        const impactSpeed = Math.hypot(st.vx, st.vy);
+        st.y = surfY - st.r;
+
+        if (st.vy > 68) {
+          Sound.playStoneClick(st.r, impactSpeed);
+          spawnSecondaryDust(st.x, surfY, 4 + Math.floor(Math.random() * 3));
+          st.vy = -st.vy * 0.24;
+        } else {
+          st.vy = 0;
+        }
+
+        // Roll down mound slope
+        const yL = stoneFloor(st, Math.max(1, nci - 2));
+        const yR = stoneFloor(st, Math.min(CELLS - 2, nci + 2));
+        const slope = (yR - yL) / (4 * CELL_W); // positive if rightward is lower (downhill)
+        st.vx += slope * 320 * dt;
+        st.vx *= Math.exp(-(Math.abs(slope) < 0.25 ? 8.5 : 4.2) * dt);
+        st.angle += (st.vx * dt) / Math.max(st.r, 3);
+
+      } else {
+        st.angle += (st.vx * 0.6 * dt) / Math.max(st.r, 3);
+      }
+    }
+
+    // 2. Stone-to-stone collisions & pile stacking
+    for (let i = 0; i < stones.length; i++) {
+      const a = stones[i];
+      if (a.state === 'buried' || a.flight) continue;
+      for (let j = i + 1; j < stones.length; j++) {
+        const b = stones[j];
+        if (b.state === 'buried' || b.flight) continue;
+        if (a.state === 'settled' && b.state === 'settled') continue;
+
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const minDist = (a.r + b.r) * 0.92;
+        const distSq = dx * dx + dy * dy;
+        if (distSq < minDist * minDist && distSq > 0.0001) {
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const overlap = minDist - dist;
+
+          const shareA = a.state === 'settled' ? 0 : b.state === 'settled' ? 1 : 0.5;
+          a.x -= nx * overlap * shareA;
+          a.y -= ny * overlap * shareA;
+          b.x += nx * overlap * (1 - shareA);
+          b.y += ny * overlap * (1 - shareA);
+
+          // Keep above terrain after separation
+          const ca = clamp(Math.floor(a.x / CELL_W), 3, CELLS - 4);
+          const cb = clamp(Math.floor(b.x / CELL_W), 3, CELLS - 4);
+          a.y = Math.min(a.y, stoneFloor(a, ca) - a.r);
+          b.y = Math.min(b.y, stoneFloor(b, cb) - b.r);
+
+          const rvx = b.vx - a.vx;
+          const rvy = b.vy - a.vy;
+          const velAlongNormal = rvx * nx + rvy * ny;
+
+          if (velAlongNormal < 0) {
+            const relSpeed = Math.abs(velAlongNormal);
+            if (relSpeed > 60) {
+              a.state = 'active';
+              b.state = 'active';
+              a.restTime = 0;
+              b.restTime = 0;
+            }
+            const impulse = relSpeed > 42 ? relSpeed * 1.32 : relSpeed;
+            const fraction = a.state === 'settled' ? 0 : b.state === 'settled' ? 1 : 0.5;
+            a.vx -= impulse * nx * fraction;
+            a.vy -= impulse * ny * fraction;
+            b.vx += impulse * nx * (1 - fraction);
+            b.vy += impulse * ny * (1 - fraction);
+
+            if (relSpeed > 42) {
+              Sound.playStoneClick(Math.min(a.r, b.r), relSpeed * 1.4);
+              spawnSecondaryDust((a.x + b.x) * 0.5, Math.max(a.y, b.y) + 3, 4 + Math.floor(Math.random() * 3));
+            }
+          }
+        }
+      }
+    }
+
+    // Measure motion after contact resolution so a gravel pile can come to rest.
+    for (const st of stones) {
+      if (st.state !== 'active' || st.flight) continue;
+      const motion = Math.hypot(st.x - st.restX, st.y - st.restY);
+      st.restTime = motion < 2.8 ? st.restTime + dt : 0;
+      if (st.roll === 1 && st.restTime >= 0.28) {
+        st.state = 'settled';
+        st.vx = st.vy = 0;
+        st.restSurface = stoneFloor(st, clamp(Math.floor(st.x / CELL_W), 0, CELLS - 1));
+      }
+    }
+  }
+
+  function hasLeewardPocket(ci) {
+    // Wind blows left -> right (+X). Check if an upwind crest (within 36px left) is >= 14px higher
+    if (ci < 22 || ci > CELLS - 8 || isProtectedCell(ci)) return false;
+    const curY = surfaceY[ci];
+    let highestUpwindY = curY; // smaller Y means higher elevation
+    const lookback = Math.max(4, ci - 22);
+    for (let k = lookback; k < ci - 1; k++) {
+      if (surfaceY[k] < highestUpwindY) {
+        highestUpwindY = surfaceY[k];
+      }
+    }
+    // Elevation drop >= 14px on leeward side of hole rim or mound slope
+    return (curY - highestUpwindY) >= 14.0;
+  }
+
+  function updateLeaves(dt) {
+    const windStr = getWindStrength();
+    const baseWindVx = 68 + windStr * 135;
+
+    for (let i = 0; i < airLeaves.length; i++) {
+      const lf = airLeaves[i];
+      lf.phase += lf.phaseSpeed * dt;
+
+      const targetVx = baseWindVx * (lf.lowGlider ? 0.85 : 1.08) + Math.sin(lf.phase) * 22;
+      lf.vx += (targetVx - lf.vx) * Math.min(1, dt * 3.5);
+      const flutterVy = Math.cos(lf.phase * 1.3) * 26 + (lf.lowGlider ? 18 : 6);
+
+      lf.x += lf.vx * dt;
+      lf.y += flutterVy * dt;
+      lf.angle = Math.sin(lf.phase) * 0.55 + 0.25;
+
+      const ci = Math.floor(lf.x / CELL_W);
+      if (ci >= 6 && ci < CELLS - 6) {
+        const surfY = visibleSoilY(lf.x);
+
+        // Check leeward vortex pocket capture
+        if (settledLeaves.length < MAX_SETTLED_LEAVES &&
+            !isProtectedCell(ci) &&
+            lf.y >= surfY - 28 &&
+            hasLeewardPocket(ci)) {
+          // Pull gently into leeward pocket
+          lf.vx *= Math.pow(0.06, dt);
+          lf.y += 68 * dt;
+          if (lf.y >= surfY - 2.2) {
+            settledLeaves.push({
+              x: lf.x + (Math.random() - 0.5) * 3,
+              cellIdx: ci,
+              yOffset: -1.2 - (settledLeaves.length % 3) * 0.7,
+              size: lf.size,
+              angle: (Math.random() - 0.5) * 0.75,
+              color: lf.color
+            });
+            // Immediately spawn replacement from left edge to maintain 16 airborne leaves
+            airLeaves[i] = createAirLeaf(false);
+            continue;
+          }
+        } else if (lf.y > surfY - 3.5) {
+          // Flat ground: skim smoothly over surface and exit right
+          lf.y = surfY - 3.5 - Math.abs(Math.sin(lf.phase)) * 3;
+        }
+      }
+
+      if (lf.x > W + 28) {
+        airLeaves[i] = createAirLeaf(false);
+      }
+    }
+  }
+
+  function updateAnimalsAndClimax(realDt, simDt) {
+    // Compute average depth across 72px (36 cells) foot span for both rivals
+    for (const pit of pits) {
+      const rv = pit.animal;
+      rv.flash = Math.max(0, rv.flash - realDt);
+      let sumDepth = 0;
+      let count = 0;
+      for (let ci = rv.footCellStart; ci <= rv.footCellEnd; ci++) {
+        const d = Math.max(0, -elevation[ci]);
+        sumDepth += d;
+        count++;
+      }
+      const avgDepth = sumDepth / count;
+      const crossingDepth = LINE_Y - (GROUND_Y - rv.height);
+      if (climaxFreezeActive) continue;
+      rv.shiver = Math.max(0, rv.shiver - realDt);
+      if (pit.pop < 0 && avgDepth >= crossingDepth * 0.61) popPlug(pit);
+      if (!rv.released && avgDepth > crossingDepth) {
+        releaseFloor(pit);
+      }
+      rv.targetSink = rv.released ? MAX_DEPTH : clamp(avgDepth, 0, MAX_DEPTH);
+      if (pit.pop >= 0 && !rv.released) rv.targetSink = Math.max(rv.targetSink, crossingDepth * 0.88);
+      // Give even the fastest strokes a moment with just the tips above the string.
+      if (rv.released && pit.pop < 0.28) rv.targetSink = crossingDepth * 0.92;
+      revealFinds(pit, Math.max(avgDepth, rv.targetSink), crossingDepth);
+
+      // Exponential decay interpolation with time constant 0.08s
+      const alpha = 1 - Math.exp(-realDt / 0.08);
+      rv.sink += (rv.targetSink - rv.sink) * alpha;
+
+      if (Math.abs(rv.sink - rv.targetSink) < 0.01) rv.sink = rv.targetSink;
+      if (!rv.stabilized && rv.sink > crossingDepth) {
+        rv.stabilized = true;
+        rv.flash = FLASH_TIME;
+        const neighbor = rv === leftRival ? rightRival : leftRival;
+        neighbor.shiver = 0.68;
+      }
+
+      // Rival blink timing linked to depth & stage 3 tension
+      let blinkInterval = 3.6;
+      if (!climaxTriggered) {
+        if (rv.sink >= 35 && !rv.stabilized) {
+          blinkInterval = elapsedTime >= 35 ? 0.62 : 0.92;
+        } else if (rv.sink >= 15 && !rv.stabilized) {
+          blinkInterval = elapsedTime >= 35 ? 1.25 : 2.1;
+        } else if (elapsedTime >= 35 && !rv.stabilized) {
+          blinkInterval = 1.45;
+        }
+      } else {
+        blinkInterval = 4.2;
+      }
+
+      if (rv.blinkPhase > 0) {
+        rv.blinkPhase += realDt / 0.15;
+        if (rv.blinkPhase >= 1) rv.blinkPhase = 0;
+      } else {
+        rv.blinkTimer -= simDt;
+        if (rv.blinkTimer <= 0) {
+          rv.blinkPhase = 0.001;
+          rv.blinkTimer = blinkInterval * (0.8 + Math.random() * 0.4);
+        }
+      }
+    }
+
+    // Center self blink (steady & calm, never moves 1 pixel vertically)
+    if (selfAnimal.satisfiedBlinkActive) {
+      selfAnimal.satisfiedBlinkProgress += realDt / 1.15;
+      if (selfAnimal.satisfiedBlinkProgress >= 1) {
+        selfAnimal.satisfiedBlinkActive = false;
+        selfAnimal.satisfiedBlinkProgress = 1;
+        selfAnimal.blinkTimer = 3.8;
+      }
+    } else if (!climaxFreezeActive && !afterglowPlayed) {
+      if (selfAnimal.blinkPhase > 0) {
+        selfAnimal.blinkPhase += realDt / 0.18;
+        if (selfAnimal.blinkPhase >= 1) selfAnimal.blinkPhase = 0;
+      } else {
+        selfAnimal.blinkTimer -= realDt;
+        if (selfAnimal.blinkTimer <= 0) {
+          selfAnimal.blinkPhase = 0.001;
+          selfAnimal.blinkTimer = 4.1 + Math.random() * 0.9;
+        }
+      }
+    }
+
+    // The beat begins on the second visible crossing, in either order.
+    if (!climaxTriggered && leftRival.stabilized && rightRival.stabilized) {
+      climaxTriggered = true;
+      climaxElapsed = 0;
+      climaxFreezeActive = true;
+      afterglowPlayed = false;
+      Sound.setSilence(true);
+      Chimes.pluck();
+    }
+
+    if (climaxTriggered) {
+      climaxElapsed += realDt;
+
+      if (climaxElapsed < 0.75) {
+        climaxFreezeActive = true;
+      } else {
+        if (climaxFreezeActive) {
+          climaxFreezeActive = false;
+          Sound.setSilence(false);
+        }
+        if (!afterglowPlayed) {
+          afterglowPlayed = true;
+          Sound.playWarmAfterglow();
+          selfAnimal.satisfiedBlinkActive = true;
+          selfAnimal.satisfiedBlinkProgress = 0;
+          selfAnimal.blinkPhase = 0;
+        }
+        afterglowWarmth = clamp((climaxElapsed - 0.75) / 1.8, 0, 1);
+
+        resetIconAlpha = Math.max(resetIconAlpha, 0.75 * smoothstep(1.7, 2.4, climaxElapsed));
+        if (climaxElapsed >= SWITCH_TIME && !isResetting) resetWorld(true);
+      }
+    }
+  }
+
+  function updateScenery(simDt, realDt) {
+    const windStr = getWindStrength();
+    for (let i = 0; i < clouds.length; i++) {
+      const c = clouds[i];
+      c.x += c.spd * (0.7 + windStr * 0.7) * simDt;
+      if (c.x > W + 160) c.x = -160;
+    }
+
+    for (let i = ripples.length - 1; i >= 0; i--) {
+      ripples[i].progress += realDt / 0.55;
+      if (ripples[i].progress >= 1) ripples.splice(i, 1);
+    }
+
+    if (isResetting) {
+      if (resetPhase === 1) {
+        resetFade += realDt / 0.45;
+        if (resetFade >= 1) {
+          resetFade = 1;
+          resetWorld();
+          resetPhase = 2;
+        }
+      } else if (resetPhase === 2) {
+        resetFade -= realDt / 0.5;
+        if (resetFade <= 0) {
+          resetFade = 0;
+          resetPhase = 0;
+          isResetting = false;
+        }
+      }
+    }
+  }
+
+  // ============================================================================
+  // Visual Atmosphere & Color Palettes (4 Stages)
+  // ============================================================================
+  function getAtmosphere() {
+    const t2 = smoothstep(15, 28, elapsedTime);
+    const t3 = smoothstep(35, 50, elapsedTime);
+    const gold = Math.max(t3, afterglowWarmth * 0.88, dawn * (1 - smoothstep(0, 1.15, elapsedTime)));
+
+    // Keep the upper sky blue through midday, then warm it through rose.
+    const dayBlue = lerpRGB([103, 193, 240], [144, 208, 253], t2);
+    const skyTop = lerpRGB(lerpRGB(dayBlue, [255, 173, 191], smoothstep(0, 0.59, gold)),
+      [255, 139, 116], smoothstep(0.55, 1, gold));
+    const skyMid = lerpRGB(lerpRGB([191, 235, 250], [255, 223, 161], t2), [255, 191, 109], gold);
+    const skyUpper = lerpRGB(lerpRGB([147, 215, 245], [255, 211, 195], t2), [255, 164, 123], gold);
+    const skyBot = lerpRGB(lerpRGB([255, 245, 207], [255, 242, 181], t2), [255, 239, 172], gold);
+
+    const hillFar = lerpRGB([150, 205, 175], [251, 173, 119], gold);
+    const hillNear = lerpRGB([145, 185, 113], [191, 150, 82], gold);
+    const groundFar = lerpRGB([254, 226, 157], [255, 211, 129], gold);
+    const groundMid = lerpRGB([245, 206, 139], [249, 192, 112], gold);
+    const groundFore = lerpRGB([222, 169, 105], [213, 135, 78], gold);
+
+    const layerSurface = stage.soil.map(c => lerpRGB(c,[255,166,81],gold * 0.095));
+    const layerBackWall = layerSurface.map(c => lerpRGB(c,[51,21,26],0.23));
+
+    // Shadow elongation factor: Stage 1 = 1.0, Stage 2 = 1.6x, Stage 3 = 2.4x
+    let shadowStretch = lerp(1.0, 1.6, smoothstep(15, 32, elapsedTime));
+    shadowStretch = lerp(shadowStretch, 2.4, Math.max(smoothstep(35, 52, elapsedTime), afterglowWarmth * 0.75));
+
+    const rimIntensity = Math.max(smoothstep(33, 48, elapsedTime), afterglowWarmth * 0.85);
+    const contrastDepth = lerp(1.0, 1.48, gold);
+
+    return {
+      skyTop,
+      skyUpper,
+      skyMid,
+      skyBot,
+      hillFar,
+      hillNear,
+      groundFar,
+      groundMid,
+      groundFore,
+      layerSurface,
+      layerBackWall,
+      shadowStretch,
+      rimIntensity,
+      contrastDepth,
+      gold
+    };
+  }
+
+  function makePlazaGradient(atm) {
+    const grad = ctx.createLinearGradient(0, 590, 0, H);
+    grad.addColorStop(0.0, rgbStr(atm.groundFar));
+    grad.addColorStop((GROUND_Y - 590) / (H - 590), rgbStr(atm.groundMid));
+    grad.addColorStop(1.0, rgbStr(atm.groundFore));
+    return grad;
+  }
+
+  // ============================================================================
+  // Rendering Pipeline
+  // ============================================================================
+  // A stationary wash of ochre and sand, drawn once and reused for the
+  // plaza and for exactly the same patch of ground in front of each cut.
+  const groundTexture = document.createElement('canvas');
+  groundTexture.width = W;
+  groundTexture.height = H - 590;
+  function paintGroundTexture() {
+    const g = groundTexture.getContext('2d');
+    for (let k = 0; k < 470; k++) {
+      const x = grain(k * 4 + 1) * W;
+      const y = grain(k * 4 + 2) * groundTexture.height;
+      const r = 20 + grain(k * 4 + 3) * 136;
+      const color = k % 2 ? '255,249,196' : '160,80,36';
+      g.save();
+      g.translate(x, y);
+      g.scale(1, 0.1 + 0.27 * grain(k * 4));
+      const wash = g.createRadialGradient(0, 0, 0, 0, 0, r);
+      wash.addColorStop(0, 'rgba(' + color + ',.071)');
+      wash.addColorStop(1, 'rgba(' + color + ',0)');
+      g.fillStyle = wash;
+      g.fillRect(-r, -r, r * 2, r * 2);
+      g.restore();
+    }
+    for (let k = 1; k <= 5900; k++) {
+      const x = grain(k * 5 + 3) * W;
+      const y = grain(k * 5 + 2) * groundTexture.height;
+      const r = (0.6 + y / 620) * (0.68 + grain(k * 5 + 4) ** 8 * 3.6);
+      g.fillStyle = k % 3 ? 'rgba(255,249,213,.22)' : 'rgba(131,65,28,.135)';
+      g.beginPath();
+      g.ellipse(x, y, r, r * (0.3 + grain(k * 5 + 1) * 0.41), grain(k * 5) - 0.5, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+  paintGroundTexture();
+
+  function fillPlaza(atm) {
+    ctx.fillStyle = makePlazaGradient(atm);
+    ctx.fillRect(0, 590, W, H - 590);
+    ctx.drawImage(groundTexture, 0, 590);
+  }
+
+  function drawReferenceLine(atm) {
+    // A single string. The ends and the point touching the bear never move.
+    const ink = lerpRGB([103,72,54],[123,61,42],atm.gold);
+    const t = climaxElapsed;
+    const amplitude = climaxFreezeActive ? 9 * Math.sin(53 * t) * Math.exp(-4 * t) : 0;
+    const light = climaxFreezeActive ? Math.sin(Math.PI * t / 0.75) : 0;
+    ctx.save();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = rgbStr(lerpRGB(ink, [255,220,94],light * 0.85));
+    if (light > 0) {
+      ctx.shadowBlur = 14 * dpr * light;
+      ctx.shadowColor = '#ffa435';
+    }
+    ctx.beginPath();
+    ctx.moveTo(0, LINE_Y);
+    if (amplitude) {
+      for (let x = 1; x <= W; x++) {
+        const dx = x - selfAnimal.cx;
+        const a = smoothstep(17, 88, Math.abs(dx));
+        ctx.lineTo(x, LINE_Y + amplitude * Math.sin(x * Math.PI * 4 / W) * a);
+      }
+    } else ctx.lineTo(W, LINE_Y);
+    ctx.stroke();
+    for (const {animal} of pits) {
+      if (!animal.flash || amplitude) continue;
+      const x = animal.cx;
+      const glow = ctx.createLinearGradient(x - 170, 0, x + 170, 0);
+      glow.addColorStop(0, 'rgba(255,218,96,0)');
+      glow.addColorStop(0.5, rgbStr([255,255,197],animal.flash / FLASH_TIME));
+      glow.addColorStop(1, 'rgba(255,218,96,0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(x - 170, LINE_Y - 2, 340, 4);
+    }
+    ctx.restore();
+  }
+
+  function drawBackgroundAndFixedLine(atm) {
+    // Sky
+    const skyGrad = ctx.createLinearGradient(0, 0, 0, 620);
+    skyGrad.addColorStop(0.0, rgbStr(atm.skyTop));
+    skyGrad.addColorStop(0.29, rgbStr(atm.skyUpper));
+    skyGrad.addColorStop(0.58, rgbStr(atm.skyMid));
+    skyGrad.addColorStop(1.0, rgbStr(atm.skyBot));
+    ctx.fillStyle = skyGrad;
+    ctx.fillRect(0, 0, W, 630);
+
+    const light = ctx.createRadialGradient(256, 240, 8, 256, 240, 600);
+    light.addColorStop(0, rgbStr([255, 249, 196], 0.32 + 0.32 * atm.gold));
+    light.addColorStop(1, 'rgba(255,244,177,0)');
+    ctx.fillStyle = light;
+    ctx.fillRect(0, 0, W, 610);
+
+    drawSun();
+    for (const c of clouds) {
+      ctx.save();
+      ctx.translate(c.x, c.y);
+      ctx.scale(c.variant % 2 ? -c.s : c.s, c.s * [0.91, 0.68, 0.97, 0.84, 0.65][c.variant]);
+      const cloud = ctx.createLinearGradient(0, -52, 0, 32);
+      cloud.addColorStop(0, rgbStr(lerpRGB([255,255,255],[255,249,217],atm.gold), 0.94));
+      cloud.addColorStop(1, rgbStr(lerpRGB([242,253,255],[255,225,188],atm.gold), 0.57));
+      ctx.fillStyle = cloud;
+      ctx.beginPath();
+      ctx.moveTo(-54, 12);
+      ctx.bezierCurveTo(-53, -4, -36, -13, -24, -9);
+      if (c.variant === 2 || c.variant === 3) {
+        ctx.bezierCurveTo(-26, -36, -3, -40, 13, -30);
+        ctx.bezierCurveTo(27, -67, 86, -52, 90, -5);
+      } else {
+        ctx.bezierCurveTo(-21, -51, 32, -66, 49, -26);
+        ctx.bezierCurveTo(72, -39, 91, -14, 90, -5);
+      }
+      ctx.bezierCurveTo(119, -8, 130, 21, 102, 24);
+      ctx.bezierCurveTo(72, 27, -62, 40, -54, 12);
+      ctx.fill();
+      if (c.variant % 3 === 0) oval(130, 17, 8.6, 4.6, 'rgba(255,254,232,.53)');
+      ctx.restore();
+    }
+
+    // Far Curved Hill (Layer 1 - purely curved ridge, zero straight horizontal lines)
+    ctx.fillStyle = washDown(542, 606, rgbStr(atm.hillFar),
+      rgbStr(lerpRGB(atm.hillFar, atm.skyBot, 0.43)));
+    ctx.beginPath();
+    ctx.moveTo(0, 566);
+    ctx.bezierCurveTo(240, 522, 470, 584, 720, 552);
+    ctx.bezierCurveTo(960, 520, 1170, 576, W, 544);
+    ctx.lineTo(W, 650);
+    ctx.lineTo(0, 650);
+    ctx.closePath();
+    ctx.fill();
+
+    drawGrove(atm);
+    // Near Curved Hill (Layer 2 - purely curved ridge)
+    ctx.fillStyle = washDown(584, 617, rgbStr(atm.hillNear),
+      rgbStr(lerpRGB(atm.hillNear, atm.groundFar, 0.46)));
+    ctx.beginPath();
+    ctx.moveTo(0, 594);
+    ctx.bezierCurveTo(290, 622, 540, 564, 830, 596);
+    ctx.bezierCurveTo(1060, 620, 1230, 578, W, 598);
+    ctx.lineTo(W, 660);
+    ctx.lineTo(0, 660);
+    ctx.closePath();
+    ctx.fill();
+
+    // Plaza Flat Earth Base (curved horizon junction so ONLY Y=480 is a straight horizontal line)
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(0, 612);
+    ctx.bezierCurveTo(360, 596, 680, 622, 1020, 604);
+    ctx.bezierCurveTo(1190, 595, 1290, 608, W, 614);
+    ctx.lineTo(W, H);
+    ctx.lineTo(0, H);
+    ctx.closePath();
+    ctx.clip();
+    fillPlaza(atm);
+    ctx.restore();
+
+    drawMeadow(atm);
+    drawGrassSubset(false, atm);
+    drawAirLeaves(atm);
+    drawReferenceLine(atm);
+  }
+
+  function drawGrassSubset(foregroundOnly, atm) {
+    const windStr = getWindStrength();
+    const grassBase = lerpRGB([134, 158, 96], [148, 134, 74], atm.gold * 0.75);
+    const grassTip = lerpRGB([164, 186, 116], [192, 162, 88], atm.gold * 0.8);
+
+    ctx.lineCap = 'round';
+    for (let i = 0; i < grassTufts.length; i++) {
+      const g = grassTufts[i];
+      if (g.fore !== foregroundOnly) continue;
+
+      const sway = Math.sin(elapsedTime * (1.8 + windStr * 1.4) + g.phase) * (2.2 + windStr * 4.2) + windStr * 3.5;
+      ctx.lineWidth = g.fore ? 2.1 : 1.6;
+
+      for (let b = 0; b < g.blades.length; b++) {
+        const bl = g.blades[b];
+        ctx.strokeStyle = rgbStr(bl.tint === 0 ? grassBase : grassTip, g.fore ? 0.88 : 0.78);
+        ctx.beginPath();
+        ctx.moveTo(g.x, g.y);
+        ctx.quadraticCurveTo(
+          g.x + bl.lean * 0.4 + sway * 0.35,
+          g.y - bl.h * 0.55,
+          g.x + bl.lean + sway,
+          g.y - bl.h
+        );
+        ctx.stroke();
+      }
+    }
+  }
+
+  // The upper and lower contours come from the same cut that supports the paws.
+  function cutDepth(i) {
+    return Math.max(0, -elevation[i]);
+  }
+
+  function rimY(i, front) {
+    const d = cutDepth(i);
+    const relief = smoothstep(0, 16, d);
+    const ripple = 1.55 * Math.sin(i * 0.23) + 0.64 * Math.cos(i * 0.73) + 0.4 * Math.sin(i * 1.65);
+    // The near edge stays at ground level in perspective. It must never
+    // follow the feet down the shaft. At full depth it covers 66px of fur.
+    const lip = front ? Math.min(18, d * 0.24) : -Math.min(33, d * 0.89);
+    return GROUND_Y + lip + relief * ripple;
+  }
+
+  function visibleSoilY(x) {
+    const i = clamp(Math.floor(x / CELL_W), 0, CELLS - 1);
+    return isDiggableCell(i) ? rimY(i, true) : surfaceY[i];
+  }
+
+  function traceRim(pit, front, reverse = false) {
+    const start = reverse ? pit.last : pit.first;
+    const end = reverse ? pit.first : pit.last;
+    const step = reverse ? -1 : 1;
+    for (let i = start; i !== end + step; i += step) {
+      ctx.lineTo((i + 0.5) * CELL_W, rimY(i, front));
+    }
+  }
+
+  function oval(x, y, rx, ry, color, angle = 0) {
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, angle, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  // Fixed grain positions keep the ground still while new scratches are added.
+  function grain(n) {
+    const v = Math.sin(n * 72.137) * 43758.5453;
+    return v - Math.floor(v);
+  }
+
+  function drawDigMarks(pit) {
+    for (const bank of [pit.outer, pit.inner]) {
+      if (!bank.work) continue;
+      const side = bank.dir;
+      const cx = pit.animal.cx;
+      const x = cx + side * 131;
+      const y = GROUND_Y + 60;
+      const dust = ctx.createRadialGradient(x, y, 0, x, y, 135);
+      dust.addColorStop(0, rgbStr([159, 72, 23], 0.23 * Math.min(1, bank.work / 2600)));
+      dust.addColorStop(1, 'rgba(164,91,36,0)');
+      ctx.fillStyle = dust;
+      ctx.fillRect(x - 135, GROUND_Y + 21, 270, 174);
+      for (const {seed, amount, spread} of bank.marks) {
+        const a = Math.min(1, Math.sqrt(amount / 820));
+        const sx = cx + side * (12 + grain(seed) * 64);
+        const sy = GROUND_Y + 48 + spread * 0.42 + grain(seed + 1) * 64;
+        const len = (bank.radius * 0.64 + 55 + 56 * grain(seed + 2)) * a;
+        const rise = 32 * grain(seed + 3) - 5;
+        const count = 2 + Math.floor(grain(seed + 4) * 3);
+        for (let j = 0; j < count; j++) {
+          const length = side * Math.min(Math.abs(bank.cx - sx) + bank.radius * 0.9,
+            len * (0.65 + grain(seed + 9 + j) * 0.38));
+          const start = sy + j * 6;
+          for (let k = 0; k < 2; k++) {
+            const top = start + k * 3;
+            ctx.beginPath();
+            ctx.moveTo(sx, top);
+            ctx.quadraticCurveTo(sx + length * 0.42, top + 11, sx + length, top - rise);
+            ctx.quadraticCurveTo(sx + length * 0.4, top + (k ? 6 : 1), sx, top);
+            ctx.fillStyle = k ? rgbStr([255, 238, 161], 0.41 * a) : rgbStr([114, 52, 20], 0.24 * a);
+            ctx.fill();
+          }
+        }
+      }
+    }
+  }
+
+  function drawClods(atm) {
+    const colors = atm.layerSurface.map(c => rgbStr(c));
+    for (const pit of pits) {
+      for (const clod of pit.clods) {
+        const { t, size: r, angle, id } = clod;
+        const x = lerp(clod.startX, clod.x, t);
+        const y = lerp(clod.startY, clod.y, t) - 330 * t * (1 - t);
+        if (t === 1) {
+          oval(x + r * 0.52, y + r * 0.34, r * 1.33, r * 0.41, 'rgba(84,44,17,.26)');
+          oval(x - r * 1.8, y + r, r * 0.34, r * 0.24, colors[id]);
+        }
+        ctx.fillStyle = colors[id];
+        ctx.beginPath();
+        ctx.moveTo(x - r, y + r * 0.3);
+        ctx.quadraticCurveTo(x - r * 0.68, y - r * 0.85, x + r * angle, y - r * 0.75);
+        ctx.quadraticCurveTo(x + r, y - r * 0.2, x + r, y + r * 0.37);
+        ctx.quadraticCurveTo(x, y + r * 0.66, x - r, y + r * 0.3);
+        ctx.fill();
+        if (r > 4) {
+          oval(x - r * 0.36, y - r * 0.28, r * 0.4, r * 0.15, 'rgba(255,234,175,.36)', -0.49);
+        }
+      }
+    }
+  }
+
+  function drawHoleBackWalls(atm) {
+    for (const pit of pits) {
+      const cx = pit.animal.cx;
+      const depth = pit.animal.targetSink;
+      if (depth < 0.15 && !excavated.subarray(pit.first, pit.last + 1).some(d => d > 0.4)) continue;
+      const strength = smoothstep(0, 20, depth);
+
+
+      ctx.save();
+      ctx.beginPath();
+      traceRim(pit, false);
+      traceRim(pit, true, true);
+      ctx.closePath();
+      ctx.clip();
+
+      const x0 = cx - 112;
+      const height = MAX_DEPTH + 32;
+      // Keep each seam continuous across the cut. More layers are revealed
+      // naturally as the floor moves down, including at the sloping sides.
+      ctx.fillStyle = rgbStr(atm.layerBackWall[0]);
+      ctx.fillRect(x0, GROUND_Y - 39, 224, height);
+      for (let layer = 1; layer < LAYER_BOTTOM.length; layer++) {
+        const seam = GROUND_Y + LAYER_BOTTOM[layer - 1] * 0.64 - Math.min(29, depth * 0.82);
+        ctx.beginPath();
+        ctx.moveTo(x0, GROUND_Y + height);
+        for (let x = x0; x <= x0 + 224; x += 3) {
+          const u = (x - cx) / 110;
+          const y = seam - 7 * u * u + Math.sin(x * 0.074 + layer) * 2.5 + Math.cos(x * 0.27) * 0.8;
+          ctx.lineTo(x, y);
+        }
+        ctx.lineTo(cx + 114, GROUND_Y + height);
+        ctx.fillStyle = rgbStr(atm.layerBackWall[layer]);
+        ctx.fill();
+      }
+
+      // Embedded gravel and short horizontal grains in the exposed strata.
+      for (let k = 0; k < 80; k++) {
+        const x = cx - 107 + grain(k * 2 + cx) * 214;
+        const y = GROUND_Y - 34 + grain(k * 2 + cx + 1) * 54;
+        oval(x, y, k % 4 === 0 ? 4 : 1.6, k % 3 ? 0.9 : 1.6,
+          k % 2 ? 'rgba(255,215,147,.27)' : 'rgba(51,23,11,.25)', Math.sin(k) * 0.28);
+      }
+      const shade = ctx.createLinearGradient(x0, 0, cx + 112, 0);
+      shade.addColorStop(0, 'rgba(65,30,13,.11)');
+      shade.addColorStop(0.45, 'rgba(35,16,6,.26)');
+      shade.addColorStop(0.86, 'rgba(44,19,7,.05)');
+      shade.addColorStop(1, 'rgba(44,19,7,.24)');
+      ctx.fillStyle = shade;
+      ctx.fillRect(x0, GROUND_Y - 39, 224, height);
+
+      // Contact shadows at the back lip and the foot of the bank.
+      for (const front of [false, true]) {
+        ctx.beginPath();
+        traceRim(pit, front);
+        ctx.lineWidth = front ? 19 : 8;
+        ctx.strokeStyle = front ? 'rgba(41,18,9,.48)' : 'rgba(72,33,12,.38)';
+        ctx.stroke();
+      }
+      ctx.restore();
+      ctx.strokeStyle = rgbStr([92, 51, 24], strength * 0.74);
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      traceRim(pit, false);
+      ctx.stroke();
+    }
+  }
+
+  // Layer 3: Standing Animals (strictly 0px vertical bounce, pixel-exact crown height)
+  function drawAnimalShadow(cx, footY, footW, height, sink, atm) {
+    const guest = cx === leftRival.cx ? leftRival : cx === rightRival.cx ? rightRival : null;
+    if (guest) cx += guest.side * 358 * (1 - arrival) ** 2;
+    const visibleH = Math.max(40, height - sink);
+    const shadowLen = (34 + visibleH * 0.16) * atm.shadowStretch;
+    const footing = (1 - smoothstep(0, 28, sink)) * (guest ? arrival : 1);
+    if (!footing) return;
+    ctx.save();
+    ctx.translate(cx + shadowLen * 0.42, footY);
+    ctx.scale(footW * 0.78 + shadowLen * 0.68, 15 + atm.shadowStretch * 2.2);
+    const shadow = ctx.createRadialGradient(-0.18, 0, 0.1, 0, 0, 1);
+    shadow.addColorStop(0, rgbStr([92,43,23], 0.3 * footing * atm.contrastDepth));
+    shadow.addColorStop(0.68, rgbStr([98,50,21], 0.19 * footing));
+    shadow.addColorStop(1, 'rgba(117,56,27,0)');
+    ctx.fillStyle = shadow;
+    ctx.fillRect(-1, -1, 2, 2);
+    ctx.restore();
+    for (const side of [-1, 1]) {
+      const stilt = guest?.kind === 'monkey';
+      oval(cx + side * (stilt ? 56 : footW * 0.3), footY - 1, stilt ? 10 : footW * 0.29, 4,
+        rgbStr([72,36,18], 0.26 * footing));
+    }
+  }
+
+  // All poses use local coordinates measured DOWN from an invariant crown.
+  // The three coats have different silhouettes as well as different colors.
+  const coats = {
+    fox: {
+      light: '#ffbb54', mid: '#ed7428', shade: '#a53d21', dark: '#603333',
+      cream: '#fff4d8', ear: '#ffb197', head: 67, chin: 109,
+      shoulder: 32, hip: 41, leg: 25, knee: 52, arm: 78, paw: 11
+    },
+    bear: {
+      light: '#ffda74', mid: '#efa438', shade: '#b85a24', dark: '#985027',
+      cream: '#fff0c6', ear: '#ffac7e', head: 58, chin: 100,
+      shoulder: 35, hip: 47, leg: 26, knee: 33, arm: 58, paw: 11.5
+    },
+    pup: {
+      light: '#b2c3d2', mid: '#77859e', shade: '#464762', dark: '#41384b',
+      cream: '#fff5e0', ear: '#b67779', head: 70, chin: 116,
+      shoulder: 42, hip: 56, leg: 31, knee: 46, arm: 72, paw: 14.5
+    }
+  };
+
+  function softFur(x, y, radius, coat) {
+    const g = ctx.createRadialGradient(x, y, 0, x, y, radius);
+    g.addColorStop(0, coat.light);
+    g.addColorStop(0.56, coat.mid);
+    g.addColorStop(1, coat.shade);
+    return g;
+  }
+
+  function washDown(y1, y2, light, dark) {
+    const g = ctx.createLinearGradient(0, y1, 0, y2);
+    g.addColorStop(0, light);
+    g.addColorStop(1, dark);
+    return g;
+  }
+
+  // The caller clips the highlights and short tufts to its silhouette.
+  function furTexture(y, w, h, seed, count) {
+    ctx.save();
+    ctx.lineCap = 'round';
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.strokeStyle = pass ? 'rgba(255,255,222,.17)' : 'rgba(89,34,22,.09)';
+      ctx.lineWidth = pass ? 1.38 : 1.08;
+      ctx.beginPath();
+      for (let k = pass; k < count; k += 2) {
+        const n = seed + k * 3;
+        const x = (grain(n) * 2 - 1) * w;
+        const sy = y + grain(n + 1) * h;
+        const len = 1.3 + 2.7 * grain(n + 2);
+        ctx.moveTo(x, sy);
+        ctx.lineTo(x + x / w * len, sy + len);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  function drawTail(fox, h, dip, coat) {
+    ctx.save();
+    ctx.translate((fox ? 5 : -7) * dip, h - coat.knee - 14 - dip * 3);
+    ctx.rotate(fox ? dip * 0.16 : -dip * 0.22);
+    ctx.beginPath();
+    if (fox) {
+      ctx.moveTo(-23, 1);
+      ctx.bezierCurveTo(-92, 28, -121, -16, -110, -73);
+      ctx.bezierCurveTo(-88, -44, -52, -67, -32, -23);
+    } else {
+      ctx.moveTo(26, 2);
+      ctx.bezierCurveTo(92, 20, 116, -47, 91, -52);
+      ctx.bezierCurveTo(77, -53, 90, -24, 40, -33);
+    }
+    ctx.closePath();
+    ctx.fillStyle = softFur(fox ? -92 : 89, -38, 76, coat);
+    ctx.fill();
+    ctx.clip();
+    ctx.fillStyle = coat.cream;
+    ctx.beginPath();
+    if (fox) {
+      ctx.moveTo(-122,-10);
+      ctx.lineTo(-97,-21);
+      ctx.lineTo(-92,-13);
+      ctx.lineTo(-85,-33);
+      ctx.lineTo(-78,-27);
+      ctx.lineTo(-74,-62);
+      ctx.lineTo(-122,-85);
+    } else {
+      ctx.ellipse(93,-51,18,15,0,0,Math.PI*2);
+    }
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawLegs(a, coat, fox, pup) {
+    const foot = a.height;
+    const w = coat.leg;
+    const knee = foot - coat.knee;
+    for (const side of [-1, 1]) {
+      const x = (a.footW - w) * 0.5 * side;
+      ctx.fillStyle = washDown(knee - 8, foot - 6, coat.shade, coat.mid);
+      ctx.beginPath();
+      ctx.roundRect(x - w / 2, knee - 24, w, coat.knee + 24, [w / 2, w / 2, 7, 7]);
+      ctx.fill();
+      if (fox || pup) {
+        ctx.fillStyle = fox ? coat.dark : coat.cream;
+        ctx.beginPath();
+        ctx.moveTo(x - w / 2, foot - 23);
+        ctx.quadraticCurveTo(x - 3, foot - 15, x + w / 2, foot - 26);
+        ctx.lineTo(x + w / 2, foot - 5);
+        ctx.lineTo(x - w / 2, foot - 5);
+        ctx.fill();
+      }
+      const px = x + side * 1.8;
+      ctx.fillStyle = fox ? washDown(foot - 14, foot, '#814939', '#472831') :
+        washDown(foot - 14, foot, coat.cream, pup ? '#e1c3b5' : '#f1b359');
+      ctx.beginPath();
+      ctx.roundRect(px - w / 2 - 2, foot - 15, w + 4, 15, [12,12,6,6]);
+      ctx.fill();
+      for (const dx of [-4.5,4.5]) {
+        oval(px + dx, foot - 3.8, 1.05, 3.5, 'rgba(62,32,18,.32)', 0.13 * side);
+      }
+    }
+  }
+
+  function drawBody(a, coat, fox, pup, dip, lift) {
+    const neck = coat.chin - 20;
+    const bottom = a.height - coat.knee + 5;
+    const w = coat.hip;
+    const shoulder = coat.shoulder;
+    const span = bottom - neck;
+    ctx.beginPath();
+    ctx.moveTo(-shoulder, neck);
+    ctx.bezierCurveTo(-shoulder - 7, neck + span * 0.28, -w - 11, bottom - 34, -w + 1, bottom - 13);
+    ctx.bezierCurveTo(-w + 9, bottom + 4, w - 9, bottom + 4, w - 1, bottom - 13);
+    ctx.bezierCurveTo(w + 11, bottom - 34, shoulder + 7, neck + span * 0.28, shoulder, neck);
+    ctx.closePath();
+    ctx.fillStyle = softFur(-18, neck + span * 0.44, span * 0.73, coat);
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    furTexture(neck, w, span, a.cx, 120);
+    const cream = washDown(neck + 24, bottom, coat.cream, pup ? '#edcfc0' : '#ffda93');
+    if (fox) {
+      ctx.fillStyle = cream;
+      ctx.beginPath();
+      ctx.moveTo(-31, neck + 8);
+      ctx.lineTo(-32, neck + 41);
+      ctx.lineTo(-25, neck + 37);
+      ctx.quadraticCurveTo(-30, neck + 79, 0, bottom - 12);
+      ctx.quadraticCurveTo(29, neck + 79, 25, neck + 38);
+      ctx.lineTo(31, neck + 41);
+      ctx.lineTo(32, neck + 8);
+      ctx.fill();
+    } else {
+      oval(-2, bottom - span * 0.45, w * 0.67, span * (pup ? 0.54 : 0.386), cream);
+      if (pup) oval(27, bottom - 32, 11, 15, coat.mid, 0.37);
+    }
+    ctx.fillStyle = washDown(neck + 14, neck + 45, 'rgba(67,25,17,.35)', 'rgba(88,34,26,0)');
+    ctx.fillRect(-w - 5, neck, w * 2 + 10, 47);
+    ctx.restore();
+
+    for (const side of [-1, 1]) {
+      const r = coat.paw;
+      const reach = coat.arm;
+      // Elbows turn out as the ground gives way. The tips rise briefly
+      // while moving and stay a little away from the flanks afterwards.
+      ctx.save();
+      ctx.translate(side * shoulder, coat.chin + 9 - lift * 4);
+      ctx.rotate(-side * (0.12 + dip * 0.36 + lift * 0.18));
+      ctx.beginPath();
+      ctx.moveTo(-r, 1);
+      ctx.bezierCurveTo(-r, -16, r, -16, r, 1);
+      ctx.bezierCurveTo(r * 1.14, reach * 0.5, r * 1.19, reach + 1, 0, reach);
+      ctx.bezierCurveTo(-r * 1.15, reach, -r * 1.2, reach * 0.52, -r, 1);
+      ctx.closePath();
+      ctx.fillStyle = softFur(-5, 17, reach * 0.87, coat);
+      ctx.fill();
+      ctx.clip();
+      oval(0, reach - 7, r + 2, 12, fox ? coat.dark : pup || coat === pale ? coat.cream : '#f4af4d');
+      for (const dx of [-3.4, 3.4]) oval(dx, reach - 4, 0.9, 2.6, 'rgba(75,40,25,.32)');
+      ctx.restore();
+    }
+  }
+
+  function drawEars(coat, fox, pup, dip) {
+    for (const side of [-1, 1]) {
+      ctx.save();
+      ctx.scale(side, 1);
+      if (fox) {
+        ctx.translate(42, 37 + 6 * dip);
+        ctx.rotate(0.34 * dip);
+        ctx.beginPath();
+        ctx.moveTo(-26,-7);
+        ctx.quadraticCurveTo(-16,-24,21,-34);
+        ctx.quadraticCurveTo(29,-36,27,-20);
+        ctx.quadraticCurveTo(25,13,7,29);
+        ctx.fillStyle = washDown(-31, 17, '#713331', coat.mid);
+        ctx.fill();
+        ctx.fillStyle = coat.ear;
+        ctx.beginPath();
+        ctx.moveTo(-10,-3);
+        ctx.quadraticCurveTo(4,-15,18,-20);
+        ctx.quadraticCurveTo(19,-3,9,11);
+        ctx.fill();
+      } else if (pup) {
+        ctx.translate(52, 26 + dip * 10);
+        ctx.rotate(0.16 * dip + side * 0.055);
+        ctx.beginPath();
+        ctx.moveTo(-19,4);
+        ctx.bezierCurveTo(9,-29,29,-2,37,39);
+        ctx.bezierCurveTo(47,75,18,86,3,57);
+        ctx.quadraticCurveTo(-14,26,-19,4);
+        ctx.fillStyle = washDown(-6, 73, '#64617a', coat.dark);
+        ctx.fill();
+        ctx.clip();
+        furTexture(-8, 42, 80, 85 + side, 76);
+      } else {
+        // Ear pivots stay inside the bear's fixed crown and paw bounds.
+        const wiggle = Math.sin(earTime * 44) * earTime / 0.55;
+        ctx.translate(wiggle * 5, wiggle * side * 4.2);
+        oval(47, 24, 17.5, 17.5, softFur(42, 14, 28, coat));
+        oval(47, 24, 10.5, 10.5, washDown(15,32,coat.dark,coat.ear));
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawHead(a, coat, fox, pup, dip, atm) {
+    const w = coat.head;
+    const chin = coat.chin;
+    const cy = chin * 0.54;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.bezierCurveTo(w * 0.64, 0, w, cy * 0.46, w, cy);
+    if (fox) {
+      ctx.lineTo(w + 9, cy + 6);
+      ctx.lineTo(w - 1, cy + 11);
+      ctx.lineTo(w + 5, cy + 15);
+    }
+    ctx.bezierCurveTo(w * 0.97, chin - 8, w * 0.51, chin, 0, chin);
+    ctx.bezierCurveTo(-w * 0.51, chin, -w * 0.97, chin - 8, -w - (fox ? 5 : 0), cy + (fox ? 15 : 0));
+    if (fox) {
+      ctx.lineTo(-w + 1, cy + 11);
+      ctx.lineTo(-w - 9, cy + 6);
+      ctx.lineTo(-w, cy);
+    }
+    ctx.bezierCurveTo(-w, cy * 0.46, -w * 0.64, 0, 0, 0);
+    ctx.closePath();
+    ctx.fillStyle = softFur(-w * 0.35, 20, chin * 0.93, coat);
+    ctx.fill();
+    ctx.save();
+    ctx.clip();
+    // All rim light stays inside the silhouette, including at the apex.
+    const rim = ctx.createLinearGradient(-w * 0.6, 10, 0, 76);
+    rim.addColorStop(0, rgbStr([255, 241, 155], 0.47 * atm.rimIntensity));
+    rim.addColorStop(1, 'rgba(255,226,155,0)');
+    ctx.strokeStyle = rim;
+    ctx.lineWidth = 8;
+    ctx.stroke();
+    furTexture(2, w, chin - 4, a.cx + 66, 215);
+
+    const faceY = cy + dip * 8;
+    const cream = washDown(faceY, chin, coat.cream, '#ffd99f');
+    if (fox) {
+      ctx.fillStyle = cream;
+      ctx.beginPath();
+      ctx.moveTo(-80, faceY - 8);
+      ctx.quadraticCurveTo(-35, faceY - 3, 0, faceY + 23);
+      ctx.quadraticCurveTo(35, faceY - 3, 80, faceY - 8);
+      ctx.lineTo(78, chin + 4);
+      ctx.lineTo(-78, chin + 4);
+      ctx.fill();
+    } else if (pup) {
+      oval(29, faceY - 9, 27, 30, washDown(faceY - 32, faceY + 22,'#4f4a60','#595571'), 0.43);
+      ctx.beginPath();
+      ctx.moveTo(-10, faceY - 58);
+      ctx.bezierCurveTo(20, faceY - 55, -9, faceY - 12, 25, faceY + 6);
+      ctx.lineTo(-21, faceY + 7);
+      ctx.quadraticCurveTo(1, faceY - 7, -10, faceY - 58);
+      ctx.fillStyle = cream;
+      ctx.fill();
+    }
+    for (const side of [-1, 1]) {
+      const x = side * w * 0.66;
+      const y = faceY + 10;
+      const blush = ctx.createRadialGradient(x, y, 2, x, y, 13);
+      blush.addColorStop(0, pup ? 'rgba(255,163,148,.76)' : 'rgba(246,95,65,.64)');
+      blush.addColorStop(1, 'rgba(255,119,92,0)');
+      oval(x, y, 14, 10, blush);
+    }
+    const muzzle = faceY + 14;
+    oval(0, muzzle + 2, pup ? 32 : 24, pup ? 20 : 17, cream);
+    if (pup || fox) {
+      for (const s of [-1,1]) {
+        for (const [x,y] of [[14,3],[17,-1],[19,5]]) oval(s*x,muzzle+y,1.22,1.22,'rgba(110,53,34,.48)');
+      }
+    }
+    ctx.restore();
+    return faceY;
+  }
+
+  function drawFace(a, fox, pup, faceY, dip, pride) {
+    const muzzle = faceY + 14;
+    const nose = pup ? 11 : fox ? 8.8 : 7.4;
+    const ink = '#3d2527';
+    ctx.save();
+    ctx.translate(0, muzzle - 5);
+    ctx.scale(nose, nose * 0.77);
+    ctx.beginPath();
+    ctx.moveTo(-1, -0.35);
+    ctx.bezierCurveTo(-1,-1.1,1,-1.1,1,-0.35);
+    ctx.bezierCurveTo(1,0.18,0.3,1,0,1);
+    ctx.bezierCurveTo(-0.3,1,-1,0.18,-1,-0.35);
+    ctx.fillStyle = washDown(-1, 1, '#643b32', '#291b23');
+    ctx.fill();
+    oval(-0.35,-0.37,0.31,0.14,'rgba(255,245,215,.57)',-0.21);
+    ctx.restore();
+
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.35;
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(0, muzzle);
+    ctx.lineTo(0, muzzle + 5);
+    ctx.stroke();
+    if (dip > 0.57) {
+      const r = smoothstep(0.57, 0.95, dip);
+      oval(0, muzzle + 7, 3.3 + r, 1.8 + r * 3.5, ink);
+      oval(0, muzzle + 7 + r * 2, 2.5, 1.4 * r, '#c16b64');
+    } else {
+      const width = 6.5 + 4 * pride;
+      ctx.beginPath();
+      ctx.moveTo(-width, muzzle + 4 - pride * 2);
+      ctx.quadraticCurveTo(0, muzzle + 8 + 4 * pride, width, muzzle + 4 - pride * 4);
+      ctx.stroke();
+    }
+    const eyeX = pup ? 29 : fox ? 27 : 24;
+    const eyeY = faceY - 7;
+    const blink = Math.sin(a.blinkPhase * Math.PI);
+    for (const side of [-1, 1]) {
+      const x = side * eyeX;
+      const r = pup ? 8.6 : 7.8;
+      if (fox || pup) {
+        oval(x, eyeY - 15 + 1.5 * dip, 7.2, 2.8, '#fff4da', side * (0.13 + 0.27 * dip));
+      }
+      if (pride > 0.76 || blink > 0.86) {
+        ctx.lineWidth = 3.65;
+        ctx.beginPath();
+        ctx.moveTo(x - r * 0.88, eyeY + 2);
+        ctx.quadraticCurveTo(x, eyeY + 2 - 10 * pride, x + r * 0.88, eyeY + 2);
+        ctx.stroke();
+      } else {
+        ctx.save();
+        ctx.translate(x, eyeY);
+        ctx.scale(1, 1 - Math.max(blink, pride) * 0.85);
+        const dx = -side * 1.12 * dip;
+        const dy = 3.55 * dip;
+        oval(0, 0, r, r + 0.85, '#fffbec');
+        ctx.clip();
+        oval(dx, dy, r * 0.79, r * 0.92, '#301d24');
+        oval(dx - 1.9, dy - 2.6, 2.1, 2.1, 'rgba(255,255,251,.97)');
+        oval(dx + 2.5, dy + 2.4, 0.92, 0.92, 'rgba(255,223,151,.73)');
+        ctx.restore();
+      }
+    }
+  }
+
+  // Small path helpers shared by the cut-paper characters and scenery.
+  function shape(d, paint) {
+    ctx.fillStyle = paint;
+    ctx.fill(new Path2D(d));
+  }
+  function stroke(d, color, width) {
+    ctx.lineCap = ctx.lineJoin = 'round';
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    ctx.stroke(new Path2D(d));
+  }
+  function box(x,y,w,h,r,paint) {
+    ctx.fillStyle = paint;
+    ctx.beginPath();
+    ctx.roundRect(x,y,w,h,r);
+    ctx.fill();
+  }
+  function star(x,y,r,paint,points=4) {
+    ctx.beginPath();
+    for (let i=0; i<points*2; i++) {
+      const a = i * Math.PI / points;
+      const s = r * (i%2 ? (points===4 ? 0.32 : 0.52) : 1);
+      ctx.lineTo(x + s*Math.sin(a),y - s*Math.cos(a));
+    }
+    ctx.closePath();
+    ctx.fillStyle = paint;
+    ctx.fill();
+  }
+
+  function textureCoat(y,w,h) {
+    ctx.save();
+    ctx.clip();
+    furTexture(y,w,h,w*13+h,156);
+    ctx.restore();
+  }
+
+  function guestEyes(a, y, gap, dip, r=8, eyebrow=false) {
+    const blink = Math.sin(a.blinkPhase * Math.PI);
+    for (const s of [-1,1]) {
+      const x = s * gap;
+      oval(x+s*12,y+13,10,6,'rgba(255,104,92,.42)',s*0.12);
+      if (eyebrow) oval(x,y-15,6.3,2.6,'#fff4d3',s*(0.1+0.34*dip));
+      ctx.save();
+      ctx.translate(x,y);
+      if (blink > 0.88) {
+        stroke('M-6 1 Q0 -3 6 1','#402334',3.1);
+      } else {
+        ctx.scale(r/8,r/8*(1-0.8*blink));
+        oval(0,0,8.6,9.2,'#fffcf0');
+        ctx.clip();
+        ctx.translate(-s*dip*1.1,2.8*dip);
+        oval(0,0,6.95,8,'#30202c');
+        oval(-2.1,-2.8,2.35,2.35,'#fffdf5');
+        oval(2.6,2.6,1,1,'#ffe9b5');
+      }
+      ctx.restore();
+    }
+  }
+  function smile(y,dip,ink='#512e30') {
+    if (dip > 0.6) {
+      oval(0,y+3,5,6,ink);
+      oval(0,y+6,3.5,2,'#f59486');
+    } else {
+      ctx.save();
+      ctx.translate(0,y);
+      stroke('M-8 0 Q0 8 8 0',ink,2.8);
+      ctx.restore();
+    }
+  }
+  function scarf(y, w, shade, light, side) {
+    ctx.save();
+    ctx.translate(0,y);
+    ctx.scale(side,1);
+    shape('M10 0 Q40 5 59 35 L42 35 32 45 Q27 25 10 13Z',shade);
+    stroke('M33 32 L46 23',light,4);
+    box(-w,0,2*w,19,10,washDown(0,19,light,shade));
+    oval(w-6,10,10,10,shade);
+    stroke('M-16 6 Q0 9 17 6','#fff6ce88',3);
+    ctx.restore();
+  }
+
+  const pale = {light:'#fffef0',mid:'#fff1e0',shade:'#dfad98',dark:'#915458',
+    cream:'#fffdf5',ear:'#ffac98',head:65,chin:103,shoulder:37,hip:47,knee:29,leg:25,arm:59,paw:12};
+  function drawRabbit(a,dip,lift,atm) {
+    for (const s of [-1,1]) {
+      // The topmost point stays at local y=0, including on the long ears.
+      ctx.save();
+      ctx.scale(s,1);
+      ctx.transform(1,0,-0.1-0.14*dip,1,36+12*dip,0);
+      oval(0,58,19,58,washDown(0,111,'#fffdf6','#edc5b0'));
+      oval(0,61,10.7,46,washDown(16,95,'#f48d93','#ffc9b4'));
+      oval(-4,34,2.6,12,'#ffded1');
+      ctx.restore();
+    }
+    const body = {height:a.height-91,footW:76,cx:a.cx};
+    ctx.save();
+    ctx.translate(0,91);
+    oval(-49,176,22,21,softFur(-57,171,27,pale));
+    drawLegs(body,pale,false,false);
+    drawBody(body,pale,false,false,dip,lift);
+    scarf(96,38,'#bd3f4d','#ff7768',-1);
+    drawHead(a,pale,false,false,dip,atm);
+    guestEyes(a,54+dip*4,26,dip,8.5);
+    oval(0,66+dip*4,6,4.6,'#e47077');
+    if (dip > 0.6) smile(74,dip);
+    else stroke('M0 68 V72 Q-7 80 -11 73 M0 72 Q7 80 11 73','#83484a',2.5);
+    for (const s of [-1,1]) {
+      oval(s*25,219,19,9,washDown(210,228,'#fffdf5','#edc8ae'));
+    }
+    ctx.restore();
+  }
+
+  function drawAlpaca(a,dip,lift) {
+    const wool = {light:'#fffcdf',mid:'#ffdfa4',shade:'#d6925e'};
+    for (const s of [-1,1]) {
+      ctx.save();
+      ctx.scale(s,1);
+      box(10,245,23,64,10,washDown(249,304,'#c98553','#ffe1ac'));
+      box(9,295,26,15,7,'#704242');
+      shape('M28 68 Q25 17 48 0 Q67 19 49 68Z',washDown(0,61,'#ffe5b2','#df9258'));
+      shape('M38 56 Q35 21 48 12 Q56 28 47 54Z','#ed937f');
+      ctx.restore();
+    }
+    oval(0,221,52,53,softFur(-19,205,77,wool));
+    for (let k=0;k<11;k++) {
+      const t = k*2*Math.PI/11;
+      const x=44*Math.cos(t), y=220+39*Math.sin(t);
+      oval(x,y,17,17,softFur(x-3,y-7,29,wool));
+    }
+    box(-29,105,58,124,26,washDown(128,203,'#bc714f','#ffe8bc'));
+    for (let k=0;k<4;k++) for (const s of [-1,1])
+      oval(s*23,144+k*19,12,16,'#ffe2ad');
+    scarf(152,36,'#147c83','#65d5bd',1);
+    for (const s of [-1,1]) {
+      const angle = s * (0.14 + dip*0.51 + lift*0.23);
+      oval(s*47,221,13,37,softFur(s*45,203,53,wool),-angle);
+      oval(s*47+Math.sin(angle)*29,221+Math.cos(angle)*29,10,9,'#74453b');
+    }
+    oval(0,95,58,59,softFur(-14,70,97,wool));
+    for (let k=0;k<15;k++) {
+      const t = k*Math.PI*2/15;
+      const x=52*Math.cos(t),y=91+50*Math.sin(t);
+      oval(x,y,18,18,softFur(x-4,y-7,29,wool));
+    }
+    oval(0,100,51,48,washDown(53,148,'#f5b57b','#ffe1ac'));
+    textureCoat(52,51,96);
+    for (let k=-2;k<=2;k++) oval(k*17,57+Math.abs(k)*3,15,15,washDown(43,78,'#fff7d9','#ffdca2'));
+    oval(0,118,27,21,'#fff4ce');
+    guestEyes(a,95,26,dip,7.8);
+    oval(0,110,7,5,'#633834');
+    stroke('M0 114 V121','#633834',2.2);
+    smile(121,dip);
+  }
+
+  function drawGiraffe(a,dip,lift) {
+    const coat = {light:'#ffea8b',mid:'#ffbc3d',shade:'#dc7a22'};
+    const brown = '#ac542e';
+    stroke('M-35 270 Q-88 264 -74 304','#ba6123',7);
+    oval(-73,308,8,17,'#733732',-0.26);
+    for (const s of [-1,1]) {
+      ctx.save();
+      ctx.scale(s,1);
+      box(10,266,23,100,11,washDown(285,355,'#cb6827','#ffcb58'));
+      box(8,350,28,18,6,'#663735');
+      oval(17,317,7,8,brown);
+      box(22,8,12,44,6,'#eb8f30');
+      oval(28,11,12,11,washDown(0,22,'#cf6b2e','#793638'));
+      shape('M40 59 Q58 25 91 32 Q85 68 45 75Z','#ffbb48');
+      shape('M48 62 Q65 39 82 39 Q72 61 48 66Z','#ee8a69');
+      ctx.restore();
+    }
+    for (let k=0;k<9;k++) oval(-22,116+13*k,10+k*0.35,10,brown);
+    shape('M-24 89 Q-18 182 -41 238 Q-71 304 0 304 Q71 304 41 238 Q18 182 24 89Z',
+      softFur(10,180,134,coat));
+    for (const [x,y,r] of [[-9,139,10],[13,166,8],[-14,188,9],[1,213,11],[23,233,10],[-25,240,10],[32,267,11],[-33,276,9]]) {
+      oval(x,y,r,r*1.16,brown,x);
+    }
+    oval(0,263,22,36,'#ffe8a4');
+    for (const s of [-1,1]) {
+      ctx.save();
+      ctx.translate(s*38,238);
+      ctx.rotate(-s*(0.2+dip*0.42+lift*0.21));
+      box(-10,-6,20,64,10,softFur(-6,26,40,coat));
+      box(-10,45,20,16,6,'#693834');
+      ctx.restore();
+    }
+    oval(0,75,58,54,softFur(-14,43,100,coat));
+    textureCoat(21,58,108);
+    oval(-38,51,9,6,brown,-0.7);
+    oval(15,36,11,7,brown,0.15);
+    oval(0,103,45,29,washDown(75,134,'#fff2b8','#e9a664'));
+    guestEyes(a,69+dip*4,27,dip,8.2,true);
+    for (const s of [-1,1]) oval(15*s,96,4,5.5,'#a8553c',s*0.35);
+    smile(111,dip);
+  }
+
+  function drawElephant(a,dip,lift) {
+    const coat = {light:'#b7d8ea',mid:'#8eaacb',shade:'#54648e'};
+    for (const s of [-1,1]) {
+      box(s*26-20,285,40,73,14,washDown(300,358,'#485980','#8ba1c3'));
+      for (let j=-1;j<=1;j++) oval(s*26+j*10,352,5.5,6,'#f4ddcf');
+      oval(s*57,275,18,50,softFur(s*55,250,77,coat),-s*(0.13+dip*0.47+lift*0.18));
+    }
+    oval(0,263,63,70,softFur(-13,262,87,coat));
+    oval(0,278,39,47,'#baccdf');
+    for (const s of [-1,1]) {
+      oval(s*66,171,39,57,softFur(s*77,145,83,coat),-s*0.34);
+      oval(s*73,170,24,40,washDown(127,211,'#bb8298','#f2b2ad'),-s*0.34);
+    }
+    oval(0,166,70,67,softFur(-13,138,110,coat));
+    textureCoat(99,70,134);
+    guestEyes(a,167+dip*4,32,dip,9,true);
+    shape('M-18 200 Q-18 232 -42 233 Q-26 224 -30 195Z M18 200 Q18 232 42 233 Q26 224 30 195Z','#fff3cd');
+    shape('M-17 184 C-19 208 -3 247 -42 230 C-56 225 -56 249 -40 253 C9 269 21 226 17 184 Q0 172 -17 184Z',
+      washDown(182,254,'#aac6de','#738ab2'));
+    stroke('M-8 199 L7 200 M-7 210 L7 211 M-6 221 L5 222','#6b81aa',2.6);
+    oval(-46,240,9,13,'#879cc0',-0.35);
+    oval(-47,238,4,7,'#526489',-0.35);
+    for (const [y,w,c1,c2,ribbon] of [[74,54,'#ff8a79','#a8344c','#ffe6a2'],[37,44,'#60d6ce','#197e8a','#ffefe2'],[0,33,'#ffdb55','#ed8130','#ec5562']]) {
+      box(-w+6,y,2*w-12,41,[12,12,5,5],washDown(y,y+36,c1,c2));
+      box(-w+6,y+22,2*w-12,11,2,ribbon);
+      box(-w-6,y+31,2*w+12,11,6,washDown(y+31,y+42,c1,c2));
+      oval(-w+15,y+12,3,7,'#ffffff54',0.25);
+    }
+  }
+
+  function drawMonkey(a,dip,lift) {
+    const coat = {light:'#d78945',mid:'#aa542e',shade:'#723632'};
+    const skin = '#ffcf90';
+    stroke('M-28 173 C-109 218 -121 96 -75 116 Q-56 130 -79 139','#88402a',14);
+    for (const s of [-1,1]) {
+      box(s*27-13,163,26,76,13,softFur(s*24,194,56,coat));
+      box(s*56-7,89,14,323,6,washDown(89,412,'#c6bd53','#7e702d'));
+      box(s*56-4,94,3.6,311,2,'#fbdf7e');
+      for (let i=0;i<5;i++) box(s*56-9,100+i*69,18,6,2,'#81642a');
+      box(s*34-26,237,52,12,4,'#96512f');
+      box(s*34-26,237,52,5,2,'#f4b35e');
+      oval(s*31,229,19,8,skin);
+      stroke('M'+s*31+' 127 Q'+s*43+' 156 '+s*56+' '+ (133-lift*8),'#98472b',19);
+      oval(s*56,130-lift*8,14,16,skin);
+      for (let j=0;j<3;j++) oval(s*62,123+j*7-lift*8,8,4,'#f4aa6b');
+    }
+    oval(0,148,42,58,softFur(-13,131,80,coat));
+    oval(0,157,27,39,washDown(116,196,'#e9a164',skin));
+    scarf(99,36,'#b83a43','#ff7061',1);
+    for (const s of [-1,1]) {
+      oval(s*57,59,23,24,softFur(s*54,45,40,coat));
+      oval(s*58,59,14,15,'#f6a478');
+    }
+    oval(0,58,62,58,softFur(-17,23,98,coat));
+    textureCoat(0,62,116);
+    for (const s of [-1,1]) oval(s*19,56,30,32,skin);
+    oval(0,80,40,29,skin);
+    guestEyes(a,55+dip*3,25,dip);
+    oval(0,72,7,4,'#623633');
+    smile(85,dip);
+  }
+
+  function drawPenguin(a,dip,lift) {
+    for (let i=0;i<4;i++) {
+      const y = 208 + 48*i, x = [0,5,-4,0][i], w=54+i*3;
+      const [hi,lo]=[['#ff8973','#ba3f3f'],['#71ddbd','#16878a'],['#ffdc67','#e28426'],['#9abdf6','#5264ae']][i];
+      ctx.save();
+      ctx.translate(x,y);
+      box(-w,0,w*2,48,6,washDown(0,48,hi,lo));
+      box(-w+5,5,w*2-10,36,4,'#ffeaad');
+      box(-w+8,8,w*2-16,30,3,hi);
+      for (const s of [-1,1]) oval(s*(w-17),23,3,3,lo);
+      if (!i) star(0,23,15,'#fff9df',5);
+      if (i===1) oval(0,23,12,12,'#fff9df');
+      if (i===2) shape('M0 10 L15 35 H-15Z','#fff9df');
+      if (i===3) box(-11,12,22,22,3,'#fff9df');
+      ctx.restore();
+    }
+    const suit = {light:'#516588',mid:'#273452',shade:'#1a233c'};
+    for (const s of [-1,1]) {
+      oval(s*28,198,25,10,washDown(188,208,'#ffcc53','#e6772a'));
+      oval(s*50,131,16,49,softFur(s*48,104,82,suit),-s*(0.51+dip*0.76+lift*0.25));
+    }
+    oval(0,134,57,67,softFur(-24,103,111,suit));
+    oval(0,144,44,53,washDown(94,197,'#fffefa','#ffe9ca'));
+    scarf(93,48,'#157c82','#55d5c2',1);
+    oval(0,55,63,55,softFur(-17,3,105,suit));
+    textureCoat(0,63,110);
+    for (const s of [-1,1]) oval(s*20,62,33,38,'#fffbec');
+    oval(0,84,39,21,'#fffbec');
+    guestEyes(a,56+dip*2,26,dip);
+    oval(0,75,13,6+dip*4,'#b34c2a');
+    oval(0,70,15,7,washDown(62,77,'#ffdb53','#f98b1b'));
+  }
+  const guests = {rabbit:drawRabbit, alpaca:drawAlpaca, giraffe:drawGiraffe,
+    elephant:drawElephant, monkey:drawMonkey, penguin:drawPenguin};
+  function drawGuest(a,dip,lift,atm) {
+    guests[a.kind](a,dip,lift,atm);
+  }
+
+  function drawStandingAnimal(animal, isSelf, atm) {
+    const fox = animal.side === -1;
+    const pup = animal.side === 1;
+    const coat = fox ? coats.fox : pup ? coats.pup : coats.bear;
+    const sink = isSelf ? 0 : animal.sink;
+    const top = GROUND_Y - animal.height + sink;
+    const lift = isSelf ? 0 : clamp((animal.targetSink - sink) / 14, 0, 1);
+    const dip = smoothstep(0, 60, sink) * 0.67 + smoothstep(0, 15, sink) * 0.33;
+    const pride = isSelf ? smoothstep(0, 0.46, animal.satisfiedBlinkProgress) : 0;
+    ctx.save();
+    ctx.translate(animal.cx, top);
+    if (!isSelf) {
+      const shake = Math.sin(44 * animal.shiver) * animal.shiver * 9;
+      const exit = smoothstep(SWITCH_TIME - 0.48, SWITCH_TIME, climaxElapsed);
+      ctx.translate(shake + animal.side * 358 * (1 - arrival) ** 2, exit * 260);
+      ctx.globalAlpha = (1 - exit) * smoothstep(0, 0.5, arrival);
+      if (animal.kind !== 'fox' && animal.kind !== 'pup') {
+        drawGuest(animal, dip, lift, atm);
+        ctx.restore();
+        return;
+      }
+    }
+    if (!isSelf) drawTail(fox, animal.height, dip, coat);
+    drawLegs(animal, coat, fox, pup);
+    drawBody(animal, coat, fox, pup, dip, lift);
+    drawEars(coat, fox, pup, dip);
+    const faceY = drawHead(animal, coat, fox, pup, dip, atm);
+    drawFace(animal, fox, pup, faceY, dip, pride);
+    ctx.restore();
+  }
+
+  // Layer 4: Foreground hole edge, stratified soil mounds, accumulated stones & drifted leaves
+  function drawForegroundHoleEdges(atm) {
+    for (const pit of pits) {
+      const depth = pit.animal.targetSink;
+      if (depth < 0.6) continue;
+      const cx = pit.animal.cx;
+      // Soft contact shading wraps around shins and haunches just inside
+      // the rim. Only the ground in front fully blocks the animal.
+      ctx.save();
+      ctx.globalAlpha = smoothstep(0, 24, depth);
+      ctx.beginPath();
+      traceRim(pit, true);
+      traceRim(pit, false, true);
+      ctx.closePath();
+      ctx.clip();
+      const yFront = rimY(Math.floor(cx / CELL_W), true);
+      ctx.fillStyle = washDown(yFront - 24, yFront, 'rgba(53,22,13,0)', 'rgba(56,22,13,.54)');
+      ctx.fillRect(cx - 112, yFront - 24, 224, 32);
+      ctx.restore();
+
+      // Repaint the intact near ground over the entire submerged part,
+      // including the old paw shadow. The ragged edge is fully opaque.
+      ctx.save();
+      ctx.beginPath();
+      traceRim(pit, true);
+      ctx.lineTo(cx + 112, GROUND_Y + MAX_DEPTH + 24);
+      ctx.lineTo(cx - 112, GROUND_Y + MAX_DEPTH + 24);
+      ctx.closePath();
+      ctx.clip();
+      fillPlaza(atm);
+      ctx.restore();
+
+      drawDigMarks(pit);
+      ctx.save();
+      ctx.globalAlpha = smoothstep(0, 7, depth);
+      ctx.lineJoin = 'round';
+      ctx.beginPath();
+      traceRim(pit, true);
+      ctx.strokeStyle = 'rgba(116,56,21,.48)';
+      ctx.lineWidth = 8;
+      ctx.stroke();
+      ctx.strokeStyle = rgbStr(lerpRGB(atm.layerSurface[0], [255, 243, 177], 0.32));
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      // Crumbling sand and exposed darker grains collect along the lip.
+      for (let k = pit.first + 2; k < pit.last - 1; k += 2) {
+        const relief = smoothstep(0, 32, cutDepth(k));
+        const r = (1.2 + grain(k) ** 2 * 6.6) * relief;
+        if (r < 0.3) continue;
+        const x = k * CELL_W + grain(k + 411) * 3;
+        const y = rimY(k, true) + grain(k + 172) * 9 - 3;
+        const id = grain(k + 51) < 0.26 ? 1 : 0;
+        oval(x + 1.7, y + r * 0.45, r * 1.24, r * 0.55, 'rgba(91,44,21,.28)');
+        oval(x, y, r * 1.16, r * 0.76, rgbStr(atm.layerSurface[id]), Math.sin(k) * 0.32);
+        oval(x - 0.3 * r, y - 0.36 * r, r * 0.61, r * 0.24, 'rgba(255,247,192,.54)', -0.23);
+      }
+      ctx.restore();
+    }
+  }
+
+  function drawStratifiedSoilMounds(atm) {
+    let i = 2;
+    while (i < CELLS - 2) {
+      if (elevation[i] <= 0.25) {
+        i++;
+        continue;
+      }
+      const first = i - 1;
+      let peak = i;
+      while (i < CELLS - 2 && elevation[i] > 0.25) {
+        if (elevation[i] > elevation[peak]) peak = i;
+        i++;
+      }
+      const last = i;
+      const x0 = (first + 0.5) * CELL_W;
+      const x1 = (last + 0.5) * CELL_W;
+      const mid = (x0 + x1) * 0.5;
+      const h = elevation[peak];
+      const base = Math.min(24, h * 0.41, (x1 - x0) * 0.22);
+      const cast = Math.min(60, h * 0.34 * atm.shadowStretch);
+      oval(mid + cast * 0.52, GROUND_Y + base * 0.48, (x1 - x0 + cast) * 0.54,
+        base + 2, 'rgba(84,40,17,.13)');
+
+      // A common projection keeps each colored band's share of the bank.
+      ctx.save();
+      const tops = depositSum.slice(first, last + 1);
+      for (let j = first + 1; j < last; j++) tops[j - first] += archivedVolume[j];
+      for (let id = 2; id >= -bands.length; id--) {
+        const old = id < 0 ? bands[bands.length + id] : null;
+        ctx.beginPath();
+        ctx.moveTo(x0, GROUND_Y);
+        for (let j = first + 1; j < last; j++) {
+          const k = j - first;
+          const total = archivedVolume[j] + depositSum[j];
+          const ratio = total ? clamp(tops[k] / total, 0, 1) : 0;
+          const u = ((j + 0.5) * CELL_W - mid) * 2 / (x1 - x0);
+          const foot = base * Math.max(0, 1 - u * u);
+          const rough = Math.min(1, elevation[j] / 15) * (Math.sin(j * 0.25 + id) * 1.1 +
+            Math.sin(j * 0.13 + id * 3) * 1.4 + grain(j + id) * 1.25);
+          const y = GROUND_Y + foot - (elevation[j] + foot) * ratio + rough;
+          ctx.lineTo((j + 0.5) * CELL_W, y);
+          tops[k] -= old ? old.volume[j] : deposits[j][id];
+        }
+        ctx.lineTo(x1, GROUND_Y);
+        ctx.quadraticCurveTo(mid, GROUND_Y + base * 2, x0, GROUND_Y);
+        ctx.fillStyle = rgbStr(lerpRGB(old ? old.color : atm.layerSurface[id], [188,108,51], 0.1));
+        ctx.fill();
+        ctx.strokeStyle = id === 2 ? 'rgba(105,59,20,.53)' : 'rgba(255,227,150,.55)';
+        ctx.lineWidth = 1.6;
+        ctx.stroke();
+        if (id === 2) ctx.clip();
+      }
+
+      const wash = ctx.createLinearGradient(x0, 0, x1, 0);
+      wash.addColorStop(0, 'rgba(255,245,207,.13)');
+      wash.addColorStop(0.36, 'rgba(255,235,190,.28)');
+      wash.addColorStop(0.5, 'rgba(249,206,143,.09)');
+      wash.addColorStop(0.68, 'rgba(48,20,7,.25)');
+      wash.addColorStop(1, 'rgba(56,25,9,.12)');
+      ctx.fillStyle = wash;
+      ctx.fillRect(x0, GROUND_Y - h - 7, x1 - x0, h + base + 9);
+      ctx.fillStyle = washDown(GROUND_Y - h, GROUND_Y + base,
+        'rgba(255,210,124,.12)', 'rgba(107,42,18,.19)');
+      ctx.fillRect(x0, GROUND_Y - h - 7, x1 - x0, h + base + 9);
+      for (let k = 0; k < (x1 - x0) * 0.7; k++) {
+        const x = x0 + grain(k * 3 + first) * (x1 - x0);
+        const y = GROUND_Y + 10 - grain(k * 3 + first + 1) * (h + 14);
+        oval(x, y, 1.2 + (k % 4) * 0.52, 1.2,
+          k % 2 ? 'rgba(255,239,183,.35)' : 'rgba(70,33,12,.24)', (x - mid) / (x1 - x0));
+      }
+      ctx.restore();
+      // Small clumps break the skyline and collect in an uneven apron.
+      for (let j = first + 1; j < last; j += 2) {
+        if (elevation[j] < 3) continue;
+        const x = (j + 0.5) * CELL_W;
+        const u = (x - mid) * 2 / (x1 - x0);
+        const bottom = GROUND_Y + base * (1 - u * u);
+        const foot = grain(j + 402) < 0.62;
+        const r = (1.6 + 4.8 * grain(j + 606)) * smoothstep(0, 22, elevation[j]);
+        const y = foot ? bottom + (grain(j + 50) - 0.43) * 13 : surfaceY[j] + 1;
+        const id = foot ? (grain(j) < 0.42 ? 1 : 0) :
+          deposits[j][2] > 2 ? 2 : deposits[j][1] > 2 ? 1 : 0;
+        oval(x + r * 0.4, y + r * 0.45, r * 1.22, r * 0.46, 'rgba(77,34,15,.28)');
+        oval(x, y, r, r * 0.74, rgbStr(lerpRGB(atm.layerSurface[id], [181,91,39], 0.31)), u * 0.6);
+        oval(x - r * 0.25, y - r * 0.38, r * 0.47, r * 0.17, 'rgba(255,233,172,.5)', -0.3);
+      }
+    }
+  }
+
+  function drawStones(atm, behind) {
+    for (let i = 0; i < stones.length; i++) {
+      const st = stones[i];
+      if (st.state === 'buried' || behind !== !!st.flight) continue;
+
+      // Ground contact shadow
+      const shOffset = st.r * 0.65 * atm.shadowStretch;
+      ctx.fillStyle = `rgba(42, 28, 16, ${(0.24 * atm.contrastDepth).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(
+        st.x + shOffset,
+        st.flight ? visibleSoilY(st.x) : st.y + st.r * 0.88,
+        st.r * (0.85 + atm.shadowStretch * 0.28),
+        st.r * 0.36,
+        0,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(st.x, st.y);
+      ctx.rotate(st.angle);
+
+      const baseCol = lerpRGB(st.color, [198, 158, 112], atm.gold * 0.32);
+      ctx.fillStyle = rgbStr(baseCol);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, st.r, st.r * st.aspect, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // River stone soft highlight & underside shade
+      ctx.fillStyle = 'rgba(255, 250, 238, 0.34)';
+      ctx.beginPath();
+      ctx.ellipse(-st.r * 0.26, -st.r * 0.24, st.r * 0.46, st.r * st.aspect * 0.36, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.strokeStyle = `rgba(55, 42, 30, ${(0.26 * atm.contrastDepth).toFixed(3)})`;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, st.r, st.r * st.aspect, 0, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.restore();
+    }
+  }
+
+  function drawLeafShape(x, y, size, angle, color, atm, withShadow) {
+    if (withShadow) {
+      ctx.fillStyle = `rgba(48, 32, 16, ${(0.18 * atm.contrastDepth).toFixed(3)})`;
+      ctx.beginPath();
+      ctx.ellipse(x + 2.5 * atm.shadowStretch, y + 1.8, size * 0.85, size * 0.32, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    const col = lerpRGB(color, [232, 172, 86], atm.gold * 0.28);
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.rotate(angle);
+    ctx.fillStyle = rgbStr(col);
+    ctx.beginPath();
+    ctx.moveTo(-size, 0);
+    ctx.quadraticCurveTo(0, -size * 0.68, size, 0);
+    ctx.quadraticCurveTo(0, size * 0.68, -size, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Central leaf vein
+    ctx.strokeStyle = 'rgba(255, 245, 215, 0.32)';
+    ctx.lineWidth = 0.7;
+    ctx.beginPath();
+    ctx.moveTo(-size * 0.75, 0);
+    ctx.lineTo(size * 0.75, 0);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawSettledLeaves(atm) {
+    for (let i = 0; i < settledLeaves.length; i++) {
+      const lf = settledLeaves[i];
+      const y = visibleSoilY(lf.x) + lf.yOffset;
+      drawLeafShape(lf.x, y, lf.size, lf.angle, lf.color, atm, true);
+    }
+  }
+
+  function drawAirLeaves(atm) {
+    for (let i = 0; i < airLeaves.length; i++) {
+      const lf = airLeaves[i];
+      drawLeafShape(lf.x, lf.y, lf.size, lf.angle, lf.color, atm, false);
+    }
+  }
+
+  function drawParticles(atm, behind) {
+    const dustCol = lerpRGB([228, 208, 174], [242, 198, 136], atm.gold);
+    for (let i = 0; i < MAX_PARTICLES; i++) {
+      const p = particles[i];
+      if (!p.active || behind !== !!p.bank) continue;
+      if (p.isDust) {
+        ctx.fillStyle = rgbStr(dustCol, Math.max(0, p.alpha));
+      } else {
+        ctx.fillStyle = rgbStr(atm.layerSurface[p.layerId]);
+      }
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, p.size * 0.5, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  function drawCenterRipples() {
+    for (let i = 0; i < ripples.length; i++) {
+      const rp = ripples[i];
+      const alpha = (1 - rp.progress) * 0.42;
+      const rx = 10 + rp.progress * 32;
+      const ry = 3 + rp.progress * 8.5;
+      ctx.strokeStyle = `rgba(115, 88, 62, ${alpha.toFixed(3)})`;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.ellipse(rp.x, rp.y, rx, ry, 0, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  function drawSun() {
+    ctx.save();
+    ctx.translate(1082,157);
+    const glow = ctx.createRadialGradient(0,0,30,0,0,247);
+    glow.addColorStop(0,'#fff5a7cd');
+    glow.addColorStop(0.45,'#fff3b252');
+    glow.addColorStop(1,'#fff2a500');
+    oval(0,0,247,247,glow);
+    for (let k=0;k<14;k++) {
+      ctx.rotate(Math.PI/7);
+      oval(0,87+Math.sin(2*elapsedTime+k)*2,4.4,k%2?9:15,'#fff7bfcc');
+    }
+    oval(0,0,62,62,'#fffae2');
+    oval(0,0,58,58,washDown(-60,60,'#fffeb7','#ffcd55'));
+    ctx.restore();
+  }
+
+  function drawGrove(atm) {
+    // Two ranks of little trees. Even the highest tip stays below the string.
+    for (let i=0;i<33;i++) {
+      const x=i*44+grain(i+222)*22;
+      const foot=563+grain(i+91)*36;
+      const h=21+Math.pow(grain(i+157),2)*39;
+      const c=lerpRGB(i%3 ? [92,170,132]:[131,184,113],[223,146,84],atm.gold);
+      const light=lerpRGB(c,[240,248,139],0.35);
+      box(x-2,foot-h*0.68,4,h*0.84,2,'#98744c');
+      oval(x,foot-h*0.65,h*0.28,h*0.59,washDown(foot-h*1.2,foot,rgbStr(light),rgbStr(c)),-0.15+grain(i)*0.3);
+      oval(x-h*0.14,foot-h*0.82,h*0.064,h*0.16,'#fff89d44',0.22);
+    }
+  }
+
+  function flower(x,y,r,c) {
+    ctx.save();
+    ctx.translate(x,y);
+    for (let k=0;k<5;k++) {
+      ctx.rotate(Math.PI*0.4);
+      oval(0,-r*0.55,r*0.37,r*0.51,c);
+    }
+    oval(0,0,r*0.37,r*0.36,'#f5ab2f');
+    oval(-r*0.09,-r*0.06,r*0.2,r*0.19,'#ffe577');
+    ctx.restore();
+  }
+
+  function drawMeadow(atm) {
+    for (const s of [-1,1]) {
+      ctx.save();
+      ctx.translate(s<0 ? 0 : W,0);
+      ctx.scale(-s,1);
+      for (let i=0;i<10;i++) {
+        const x=16*i, y=610+grain(i+s)*8;
+        const h=(1-x/182)*53+grain(i+20*s)*22;
+        oval(x,y,32,h*0.81,washDown(y-h,y+5,'#afce65','#6ca452'));
+      }
+      for (let i=0;i<23;i++) {
+        const x=grain(32*i+s)*148, y=610-(1-x/160)*grain(i*46+s)*42;
+        oval(x,y,4,7,i%2?'#c4de6a':'#619747',grain(i+7)*2-1);
+        if (i%4===0) flower(x+3,y,5+grain(i)*5,i%8?'#ff9a84':'#fff9d9');
+      }
+      ctx.restore();
+    }
+    for (let i=0;i<72;i++) {
+      const x=i*18.6+grain(i+61)*17;
+      const y=605+Math.sin(x*0.012)*4+grain(i*51)*12;
+      oval(x,y,4+grain(i*3)*5,1.9,'#ffe799',grain(i)*0.35);
+      if (i%5===0) flower(x,y-6,4+grain(i+12)*3,'#fffce0');
+    }
+  }
+
+  function drawPawHints() {
+    if (climaxTriggered) return;
+    for (const pit of pits) {
+      const a = pit.animal;
+      const strength = (1-smoothstep(0,19,a.targetSink))*arrival;
+      if (strength<=0) continue;
+      ctx.save();
+      ctx.globalAlpha = strength;
+      ctx.translate(a.cx,GROUND_Y+21);
+      oval(0,0,105,20,'#db863d48');
+      for (let k=0;k<27;k++) {
+        const x = (grain(k+a.cx)-0.5)*192, y = grain(k*3)*19;
+        oval(x,y,1.7+grain(k+7)*3,2,k%2?'#ac5e31aa':'#fff0ab');
+      }
+      const swipe = Math.sin(elapsedTime*3+a.side*0.58);
+      stroke('M-58 2 Q0 10 58 2','#ae5d33a8',6);
+      stroke('M-58 5 Q0 13 58 5','#ffe9a4',3);
+      for (const s of [-1,1]) {
+        ctx.save();
+        ctx.scale(s,1);
+        ctx.translate(53+7*Math.max(0,s*swipe),1);
+        stroke('M-5 -7 L7 0 L-4 9','#ad5c2e',5);
+        ctx.restore();
+      }
+      oval(39*swipe,4-2*swipe*swipe,12,5,'#fff3be');
+      ctx.restore();
+    }
+  }
+
+  function drawPetals() {
+    // A few windblown petals precede the much fuller shower after the beat.
+    const shower = climaxElapsed - 0.75;
+    for (let k=0;k<(shower>0 ? 83 : 6);k++) {
+      const t = k<6 ? (elapsedTime*0.105+grain(k+20))%1 :
+        (shower-grain(k)*0.8)/(1.68+grain(k+32)*1.1);
+      if (t<0 || t>=1) continue;
+      const x = grain(k+80)*W + t*87 + Math.sin(k+13*t)*44 - 52;
+      const y = k<6 ? t*650-6 : 240*grain(k+23) + t*687;
+      const r = k<6 ? 7 : 7+grain(k+49)*7;
+      ctx.save();
+      ctx.translate(x,y);
+      ctx.rotate(k+t*7);
+      ctx.scale(r,r*(0.3+0.66*Math.abs(Math.sin(k+t*11))));
+      ctx.globalAlpha = (1-smoothstep(0.78,1,t))*smoothstep(0,0.1,t);
+      shape('M-1 0 Q-0.3 -1.1 1 -0.47 L0.74 0 L1 0.34 Q0 1 -1 0', k%3?'#ff9fa8':'#fff4d7');
+      shape('M-1 0 Q0 -0.18 0.88 0.37 Q0 1 -1 0', k%3?'#ffd9d4':'#ffe196');
+      ctx.restore();
+    }
+  }
+
+  const jewelColors = [
+    ['#baffea','#1ed1ab','#08776d'],['#ffdbf1','#f95b89','#a62759'],
+    ['#dcf7ff','#4dbdff','#3257b4'],['#fff7cd','#ffcc38','#e4781d'],['#fbdcff','#ba85f6','#6942af']
+  ];
+  function jewel(i) {
+    const [hi,mid,lo] = jewelColors[i];
+    shape('M-17 -5 L-8 -14 H8 L17 -5 L0 15Z',lo);
+    shape('M-17 -5 L-8 -14 H8 L17 -5Z',hi);
+    shape('M-17 -5 H9 L0 15Z',mid);
+    shape('M-17 -5 H-7 L0 15Z',hi);
+    shape('M-7 -5 L0 -14 L8 -5Z',mid);
+    shape('M8 -14 L17 -5 H8Z',mid);
+    stroke('M-17 -5 L-8 -14 H8 L17 -5 L0 15Z','#652d354f',1.4);
+    star(-8,-6,5,'#fffef0');
+  }
+
+  function trinket(id) {
+    ctx.save();
+    switch (id) {
+      case 0:
+        ctx.rotate(0.35);
+        shape('M-14 -5 Q-15 14 0 20 Q15 13 14 -5Z',washDown(-6,18,'#b35022','#ffb738'));
+        stroke('M-7 2 L-5 9','#ffe99c',3);
+        stroke('M0 -11 Q0 -17 4 -20','#773429',4);
+        box(-17,-13,34,12,[10,10,4,4],washDown(-13,-1,'#bd7341','#733526'));
+        for (let n=-1;n<=1;n++) oval(n*8,-8,2.7,1.7,'#f3ab5f');
+        oval(-6,-16,8,3.6,'#9ac451',0.46);
+        break;
+      case 1:
+        shape('M-5 13 L-20 -2 Q-22 -10 -14 -10 Q-12 -17 -6 -15 Q0 -22 6 -15 Q13 -16 15 -9 Q22 -8 19 -1 L6 14Z',
+          washDown(-17,14,'#fff4d9','#ff806b'));
+        for (let i=-2;i<=2;i++) {
+          ctx.save();
+          ctx.translate(0,15);
+          ctx.rotate(0.34*i);
+          stroke('M0 0 V-26','#e16b63',2);
+          stroke('M-2 0 V-25','#ffefd7',2);
+          ctx.restore();
+        }
+        oval(0,14,9,4,'#ffcead');
+        break;
+      case 2: {
+        const glass=ctx.createRadialGradient(-6,-8,1,0,0,18);
+        glass.addColorStop(0,'#ecfdff');
+        glass.addColorStop(0.54,'#58dfec');
+        glass.addColorStop(1,'#305abb');
+        oval(0,0,18,18,glass);
+        ctx.clip();
+        shape('M-18 12 C0 -12 10 10 15 -15 C14 14 -6 1 -18 12','#fff394');
+        shape('M-18 13 C3 -7 14 6 16 -12 C18 14 -7 6 -18 13','#f76b7d');
+        oval(-7,-8,6,3.2,'#fff',-0.59);
+        oval(9,11,4,1.8,'#abedff',-0.66);
+        break;
+      }
+      case 3:
+        oval(0,0,20,18,'#9c7052',-0.52);
+        stroke('M12 13 C-5 24 -26 3 -11 -11 C2 -23 22 -8 12 6 C7 14 -7 10 -6 0 Q-4 -8 4 -4 Q8 1 3 3','#ffe5b8',5.2);
+        for (let k=0;k<8;k++) {
+          ctx.rotate(-0.55);
+          stroke('M-16 1 L-12 0','#d59b6c',1.7);
+        }
+        break;
+      case 4:
+        shape('M-11 12 L-13 -9 L-2 -22 L9 -10 L7 12 L-1 19Z','#9884ff');
+        shape('M-11 12 L-13 -9 L-7 -6 L-4 14Z','#6deaff');
+        shape('M-13 -9 L-2 -22 L-7 -6Z','#f7ffff');
+        shape('M-7 -6 L-2 -22 L9 -10Z','#c5bbff');
+        shape('M6 1 L17 -8 L19 3 L10 17 L0 19Z','#40a7ea');
+        shape('M6 1 L17 -8 L13 2 L0 19Z','#97fcff');
+        star(-6,-8,7,'#fffdeb');
+        break;
+      case 5:
+        ctx.rotate(0.72);
+        stroke('M0 -3 V20 M0 17 H8 M0 10 H6','#f4ac24',6);
+        stroke('M-1 -2 V20','#fff08c',2);
+        oval(0,-9,12,12,'#ee951f');
+        oval(0,-10,11,11,'#ffda3f');
+        oval(0,-10,6,6,'#92603a');
+        star(-7,-16,6,'#fffaff');
+        break;
+      case 6:
+        shape('M-20 -12 L-10 -3 L0 -18 L10 -3 L20 -12 L15 14 H-15Z',washDown(-14,14,'#fff168','#f39714'));
+        box(-16,10,32,6,3,'#ffe676');
+        for (const s of [-1,1]) oval(19*s,-12,3,3,'#ffe86d');
+        oval(0,-17,3.5,3.5,'#ffef89');
+        oval(0,2,5,6,'#c43d59');
+        star(-2,0,3,'#fffcd2');
+    }
+    ctx.restore();
+  }
+
+  function drawCollection() {
+    for (const x of [78,428]) {
+      box(x-6,-5,12,54,6,'#88572e');
+      box(x-4,-5,6,52,3,'#deab65');
+      for (let k=0;k<7;k++) {
+        oval(x,k*7,6,1.8,'#99582c',0.52);
+        oval(x-1,k*7-2,5,1.7,'#f9d995',0.52);
+      }
+    }
+    box(22,35,462,100,37,'#62412533');
+    box(22,28,462,100,37,'#8f4927');
+    box(22,25,462,96,36,washDown(25,125,'#ffe69a','#cf7739'));
+    box(27,29,452,89,32,washDown(29,120,'#d08d48','#eda557'));
+    for (let i=0;i<32;i++) {
+      const y = 36+grain(i*51)*74;
+      oval(62+grain(34*i+12)*386,y,8+grain(i)*24,1,'#90402238');
+    }
+    for (const x of [78,428]) {
+      oval(x,34,9,7,'#9c5629');
+      oval(x,31,6,6,'#ffe393');
+      oval(x-1,29,3,2,'#fff3ce');
+    }
+    for (let i=0;i<7;i++) {
+      const x=slotX(i), y=slotY(i);
+      const n = collection[i] - prizes.filter(p=>p.id===i).length;
+      ctx.save();
+      ctx.translate(x,y);
+      oval(0,2,27.5,27,'#ffda85');
+      oval(0,0,27.5,27.5,'#834226');
+      oval(0,1,25,24.5,washDown(-25,26,n?'#773b29':'#9a542f',n?'#b76836':'#c87d46'));
+      if (n>0) {
+        for (let k=0;k<Math.min(6,n-1);k++) {
+          const t=k*0.29-0.73;
+          oval(Math.sin(t)*28,Math.cos(t)*28,4.1,4.1,'#9b5122');
+          oval(Math.sin(t)*28,Math.cos(t)*28,3.2,3.2,'#fff6a2');
+        }
+        const t = Math.sin(hops[i]/0.58*Math.PI);
+        ctx.translate(0,-11*t);
+        ctx.rotate(-0.21*t);
+        ctx.scale(1+0.32*t,1+0.32*t);
+        trinket(i);
+      } else {
+        ctx.globalAlpha=0.19;
+        trinket(i);
+      }
+      ctx.restore();
+    }
+    for (const p of prizes) {
+      if (p.age<0) continue;
+      const t = smoothstep(0.4,1.24,p.age);
+      const x = lerp(p.x,slotX(p.id),t);
+      const y = lerp(p.y-116*smoothstep(0,0.4,p.age),slotY(p.id),t) - 116*t*(1-t);
+      const r = 1 + 0.48*Math.sin(Math.PI*p.age/1.24);
+      ctx.save();
+      ctx.translate(x,y);
+      ctx.scale(r,r);
+      const glow=ctx.createRadialGradient(0,0,7,0,0,38);
+      glow.addColorStop(0,'#fff9a3f2');
+      glow.addColorStop(1,'#fff16d00');
+      oval(0,0,38,38,glow);
+      ctx.rotate(Math.sin(t*6.28)*0.36);
+      trinket(p.id);
+      star(18,-15,6,'#fffce3');
+      ctx.restore();
+    }
+    for (const p of sparks) {
+      const r = (1-p.t)*p.size;
+      star(p.x+p.dx*(10+34*p.t),p.y+p.dy*(10+34*p.t),r,'#fffbc4');
+    }
+  }
+
+  function drawPlugs() {
+    for (const pit of pits) {
+      const t = pit.pop;
+      if (t>=0.96 || (t<0 && !hasPlug(pit))) continue;
+      const a = pit.animal;
+      const u = Math.max(0,t/0.96);
+      const x = plugX(pit)+a.side*114*u;
+      const y = GROUND_Y+3 + 70*u - 604*u*(1-u);
+      const size = t<0 ? 0.65+0.35*smoothstep(0.2,0.6,a.targetSink/(a.height-selfAnimal.height)) : 1;
+      if (t >= 0 && t < 0.32) {
+        ctx.save();
+        ctx.translate(plugX(pit), GROUND_Y);
+        ctx.globalAlpha = 1 - t/0.32;
+        for (let i = -3; i <= 3; i++) {
+          ctx.save();
+          ctx.rotate(i*0.4);
+          ctx.translate(0,-18-t*145);
+          stroke('M0 -21 L0 -2','#fff7b3',4);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+      ctx.save();
+      ctx.globalAlpha = 1-smoothstep(0.79,1,u);
+      ctx.translate(x,y);
+      ctx.rotate(a.side*(0.16+5*u+0.12*Math.sin(elapsedTime*11)));
+      ctx.scale(size,size);
+      if (a.side<0) {
+        shape('M-28 7 L-21 -16 L-4 -25 L18 -21 L28 -5 L23 13 L-12 18Z',washDown(-25,18,'#b6bac8','#5e5770'));
+        shape('M-28 7 L-21 -16 L-4 -25 L18 -21 L3 -12Z','#e0dde0');
+        shape('M3 -12 L18 -21 L28 -5 L23 13 L8 6Z','#78768a');
+        stroke('M-15 -3 L-8 0 L2 -6','#fff3be',2.6);
+      } else {
+        for (const s of [-1,0,1]) {
+          oval(13*s,-30+Math.abs(s)*6,8,21,s?'#55a24c':'#94bf45',s*0.81);
+          stroke('M0 -9 L'+16*s+' -32','#d0df5d',2.5);
+        }
+        shape('M0 -15 C-29 -21 -31 13 -7 19 L-1 28 L2 20 C31 12 27 -20 0 -15Z',
+          washDown(-15,20,'#f583aa','#fff4dc'));
+        oval(-10,-4,6,3,'#ffffffa3',-0.54);
+      }
+      if (t<0) star(-23,-20,6+Math.sin(elapsedTime*7)*3,'#fff9d7');
+      ctx.restore();
+    }
+  }
+
+  function drawGems() {
+    for (const {t,bank,dir,size,color} of slides) {
+      if (t < 0) continue;
+      const x = bank.cx + dir * bank.radius * (0.05 + t*t*0.91);
+      const y = visibleSoilY(x) - size - Math.abs(11*Math.sin(t*13))*(1-t);
+      oval(x,y,size,size*0.8,rgbStr(color,1-smoothstep(0.8,1,t)),dir*t*5);
+    }
+    for (const g of gems) {
+      if (g.t<0 && !g.replay) continue;
+      const s=g.t>=1 ? 0.85 : 1;
+      ctx.save();
+      ctx.translate(g.x,g.y);
+      if (g.t>=1) oval(1,11,18,5,'#78352252');
+      ctx.scale(s,s);
+      ctx.rotate(g.t<1 ? g.bank.dir*g.t*2*Math.PI : 0.08*(g.index-1));
+      jewel(g.color);
+      if (g.t===1) {
+        const twinkle = Math.sin(elapsedTime*3+g.index*12.8+g.x);
+        if (twinkle>0.64) star(9,-8,24*(twinkle-0.64),'#fffef0');
+      }
+      ctx.restore();
+    }
+  }
+
+  function ledge(x) {
+    return 811 + 9*Math.sin(0.016*x) + 6*Math.cos(x*0.034) + 2.3*Math.sin(x*0.074);
+  }
+
+  function drawGallery(atm) {
+    const soil = atm.layerSurface;
+    ctx.save();
+    ctx.beginPath();
+    ctx.moveTo(-6,H+6);
+    for (let x=-6;x<=W+9;x+=3) ctx.lineTo(x,ledge(x));
+    ctx.lineTo(W+9,H+6);
+    ctx.closePath();
+    ctx.fillStyle = washDown(800,H,rgbStr(lerpRGB(soil[1],[234,145,70],0.3)),rgbStr(soil[2]));
+    ctx.fill();
+    ctx.strokeStyle = '#ffdf98';
+    ctx.lineWidth = 5;
+    ctx.stroke();
+    ctx.clip();
+    for (let j=0;j<3;j++) {
+      ctx.beginPath();
+      ctx.moveTo(-4,H);
+      for (let x=-4;x<=W+4;x+=4) {
+        const y=849+j*67+15*Math.sin(x*0.009+j*4)+7*Math.cos(x*0.023)+1.4*Math.sin(x*0.064);
+        ctx.lineTo(x,y);
+      }
+      ctx.lineTo(W,H);
+      ctx.closePath();
+      ctx.fillStyle=rgbStr(lerpRGB(soil[2],[50,21,31],0.12+j*0.22),0.38+j*0.18);
+      ctx.fill();
+      ctx.lineWidth=2.2;
+      ctx.strokeStyle='#ffdd922e';
+      ctx.stroke();
+    }
+    for (let k=0;k<540;k++) {
+      const x=grain(k+380)*W;
+      const y=ledge(x)+grain(k+1413)*222;
+      const r=1+grain(k+148)**7*9;
+      oval(x,y,r*1.25,r*0.68,k%2?'#4c22233e':'#ffe4973c',Math.sin(k)*0.34);
+    }
+    for (let k=0;k<28;k++) {
+      const x=k*51+grain(k+36)*27;
+      ctx.save();
+      ctx.translate(x,ledge(x)-2);
+      const r=0.45+grain(k*78+1);
+      ctx.scale(k%2?-r:r,r);
+      stroke('M0 0 C-6 15 16 19 7 35 M6 20 L20 23 L24 30 M0 9 L-8 15 L-9 23','#7a392760',4.4);
+      stroke('M0 0 C-6 15 16 19 7 35 M6 20 L20 23 L24 30 M0 9 L-8 15 L-9 23','#ffcd815e',2);
+      ctx.restore();
+    }
+    // Specimens in the cut face echo the things hiding under the paws.
+    for (const [x,y,r] of [[77,917,1.12],[201,974,0.76],[517,882,0.85],[628,986,1.05],
+      [783,872,0.8],[865,963,0.94],[1181,876,0.72],[1276,960,1.24]]) {
+      ctx.save();
+      ctx.translate(x,y);
+      ctx.rotate(0.68*Math.sin(x));
+      ctx.globalAlpha=0.73;
+      ctx.scale(r,r);
+      if (stage===rounds[0]) {
+        if (x%2) {
+          shape('M-20 9 Q-16 -23 21 -15 Q17 11 -20 9','#ecac5d');
+          stroke('M-23 12 L12 -10 M-10 3 L-9 -6 M-5 0 L6 1','#9b532d',1.9);
+        } else {
+          oval(0,0,20,12,'#693927');
+          oval(-1,-2,17,9,'#c68051');
+          oval(-5,-6,9,3,'#efb46d');
+        }
+      } else if (stage===rounds[1]) trinket(x%2 ? 1 : 2);
+      else if (stage===rounds[2]) {
+        if (x%2) trinket(3);
+        else {
+          oval(0,0,29,21,'#463744');
+          for (let j=0;j<5;j++) oval(17*Math.cos(j*2),11*Math.sin(j*2),8,5,'#efb656',j);
+        }
+      } else trinket(x%2 ? 4 : 5);
+      ctx.restore();
+    }
+    for (const pit of pits) {
+      const a = pit.animal;
+      const open = smoothstep(0,0.65,a.sink / (a.height-selfAnimal.height));
+      ctx.save();
+      ctx.translate(a.cx,925);
+      ctx.scale(0.85+open*0.15,0.85+open*0.15);
+      drawRoom(a.side>0,open);
+      ctx.restore();
+    }
+    ctx.restore();
+    for (let k=0;k<132;k++) {
+      const x = grain(k+323)*W;
+      const y = ledge(x)+grain(k+745)*10;
+      const r=2+grain(k+201)*5;
+      oval(x,y,r*1.8,r*0.7,k%3?'#efa85d':'#ffdb93',0.16*Math.sin(k));
+    }
+    for (const x of [21,132,474,574,725,912,1172,1323]) {
+      const y=ledge(x)-3;
+      for (let j=-2;j<=2;j++) oval(x+j*7,y-10,4,15+5*grain(x+j),j%2?'#8eaa45':'#a8c057',0.32*j);
+      if (x%2) flower(x+8,y-23,9,'#fff3be');
+    }
+  }
+
+  function drawRoom(squirrel,open) {
+    const time = elapsedTime + (squirrel ? 1.4 : 0);
+    const cheer = afterglowPlayed && climaxElapsed<SWITCH_TIME-0.3;
+    const clap = cheer ? (1-Math.cos((climaxElapsed-0.75)*Math.PI*7))*0.5 : 0;
+    oval(0,4,95,92,'#48233061');
+    oval(0,1,90,90,'#683222');
+    oval(0,0,86,86,washDown(-86,86,'#ffcd77','#af602e'));
+    for (let j=0;j<16;j++) {
+      ctx.save();
+      ctx.rotate(j*Math.PI/8);
+      stroke('M0 73 L0 86','#a8552a',2.8);
+      oval(12,79,2,2,'#894528');
+      ctx.restore();
+    }
+    const warmth=ctx.createRadialGradient(-33,-27,8,0,0,82);
+    warmth.addColorStop(0,'#ffca62');
+    warmth.addColorStop(0.48,'#bc6038');
+    warmth.addColorStop(1,'#4d2631');
+    oval(0,0,74,74,warmth);
+    ctx.save();
+    ctx.clip();
+    stroke('M-50 -76 V-45','#47253a',3);
+    box(-60,-46,20,22,6,'#743b2c');
+    box(-57,-43,14,16,5,'#fff0a3');
+    star(-50,-35,9,'#fffbc9');
+    stroke('M30 -65 Q35 -33 78 -16 M35 -78 Q45 -40 84 -37','#e0864e',7);
+    box(31,7,45,6,2,'#713833');
+    for (let j=0;j<3;j++) box(43+8*j,-15-2*j,7,23+2*j,1,['#67ac96','#ffc157','#b35743'][j]);
+    ctx.fillStyle='rgba(52,24,37,'+(0.34*(1-open))+')';
+    ctx.fillRect(-80,-80,160,160);
+    ctx.save();
+    ctx.translate(0,10-11*open-(cheer?4*clap:0));
+    const coat=squirrel ? {light:'#ffb451',mid:'#ec7634',shade:'#8c3e24'} :
+      {light:'#827182',mid:'#564458',shade:'#33273d'};
+    const cream=squirrel?'#ffe4ab':'#e3bb9c';
+    if (squirrel) {
+      oval(46,19,19,32,softFur(53,9,42,coat),0.25);
+      for (const s of [-1,1]) {
+        oval(s*28,-23,12,20,softFur(s*27,-28,28,coat),s*0.32);
+        oval(s*28,-23,6,13,'#c15741',s*0.32);
+      }
+    }
+    oval(0,58,42,37,softFur(-10,40,64,coat));
+    oval(0,0,43,37,softFur(-15,-26,72,coat));
+    for (const s of [-1,1]) {
+      oval(s*13,16,squirrel?26:19,squirrel?19:17,cream);
+      if (squirrel) oval(s*6,-22,2.8,14,'#99432c',s*0.14);
+      if (cheer || time%4.5<0.16) {
+        ctx.save();
+        ctx.translate(s*19,-3);
+        stroke('M-6 3 Q0 -6 6 3','#291b27',3.6);
+        ctx.restore();
+      } else {
+        oval(s*19,-4,6,7,'#271b27');
+        oval(s*19-1.5,-7,2,2,'#fff9eb');
+      }
+      oval(s*30,8,6,3,'#ff9586');
+    }
+    oval(0,7,squirrel?6:12,squirrel?5:8,squirrel?'#54262a':'#f58b87');
+    oval(-2,5,3,1.6,'#ffe6c5');
+    if (cheer) { oval(0,22,7,6,'#732b37'); oval(0,25,5,2.8,'#ff8e7e'); }
+    else smile(19,0);
+    ctx.restore();
+    oval(0,64,70,13,'#6b3123');
+    oval(0,59,69,10,'#d88745');
+    for (const s of [-1,1]) {
+      const x=s*(cheer?33-22*clap:27), y=cheer?43-3*clap:54;
+      oval(x,y,13,11,squirrel?'#ffd493':'#f6ba9e',s*0.35);
+      for (const j of [-1,1]) oval(x+j*4,y+5,0.96,3.9,'#b36655');
+      if (clap>0.78) {
+        star(51*s,24,7,'#fff5a7');
+        star(42*s,9,4,'#fffcec');
+      }
+    }
+    ctx.restore();
+  }
+
+  // Minimal non-verbal circular arrow reset icon (diameter 44px, semi-transparent thin line art)
+  function drawResetIcon() {
+    if (resetIconAlpha <= 0.005) return;
+    ctx.save();
+    ctx.translate(RESET_ICON_X, RESET_ICON_Y);
+
+    // Subtle translucent backing disc (exact diameter 44px -> radius 22px)
+    ctx.fillStyle = `rgba(255, 252, 244, ${(resetIconAlpha * 0.28).toFixed(3)})`;
+    ctx.strokeStyle = `rgba(92, 76, 60, ${(resetIconAlpha * 0.35).toFixed(3)})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.arc(0, 0, RESET_ICON_R, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    // Inner circular arrow path (pure geometric vector lines, zero text/symbols)
+    const arcR = 11.5;
+    const startAng = -Math.PI * 0.32;
+    const endAng = Math.PI * 1.32;
+    ctx.strokeStyle = `rgba(82, 66, 50, ${resetIconAlpha.toFixed(3)})`;
+    ctx.lineWidth = 1.9;
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    ctx.arc(0, 0, arcR, startAng, endAng, false);
+    ctx.stroke();
+
+    // Arrowhead at endAng
+    const tipX = Math.cos(endAng) * arcR;
+    const tipY = Math.sin(endAng) * arcR;
+    const tangentAng = endAng + Math.PI * 0.5;
+    const wing1 = tangentAng + Math.PI * 0.76;
+    const wing2 = tangentAng - Math.PI * 0.76;
+    const wingLen = 5.5;
+
+    ctx.beginPath();
+    ctx.moveTo(tipX + Math.cos(wing1) * wingLen, tipY + Math.sin(wing1) * wingLen);
+    ctx.lineTo(tipX, tipY);
+    ctx.lineTo(tipX + Math.cos(wing2) * wingLen, tipY + Math.sin(wing2) * wingLen);
+    ctx.stroke();
+
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // Main Loop
+  // ============================================================================
+  resetWorld();
+  let lastTimestamp = performance.now();
+
+  function frame(now) {
+    const realDt = clamp((now - lastTimestamp) / 1000, 0.001, 0.05);
+    lastTimestamp = now;
+
+    // Stage 4 Climax Freeze: strictly 0.75s at timescale 0.02
+    const timeScale = climaxFreezeActive ? 0.02 : 1.0;
+    const simDt = realDt * timeScale;
+
+    if (!climaxFreezeActive && !isResetting) {
+      elapsedTime += realDt;
+    }
+
+    updateIntroBreeze(simDt);
+    updateParticles(simDt);
+    updateAngleOfRepose(timeScale);
+    updateStones(simDt);
+    updateLeaves(simDt);
+    updateAnimalsAndClimax(realDt, simDt);
+    updateExtras(simDt, realDt);
+    updateScenery(simDt, realDt);
+    Sound.update(realDt, getWindStrength(), elapsedTime);
+
+    // Render strict 4-layer spatial hierarchy
+    const atm = getAtmosphere();
+
+    // 1. Background & Single Fixed Horizontal Line (Y = 480px)
+    drawBackgroundAndFixedLine(atm);
+
+    // 2. Excavated Hole Back Wall Cross-Section
+    drawHoleBackWalls(atm);
+    drawPawHints();
+    drawParticles(atm, true);
+    drawStones(atm, true);
+
+    // 3. Standing Animals & Their Shadows
+    drawAnimalShadow(leftRival.cx, GROUND_Y + leftRival.sink, leftRival.footW, leftRival.height, leftRival.sink, atm);
+    drawAnimalShadow(selfAnimal.cx, GROUND_Y, selfAnimal.footW, selfAnimal.height, 0, atm);
+    drawAnimalShadow(rightRival.cx, GROUND_Y + rightRival.sink, rightRival.footW, rightRival.height, rightRival.sink, atm);
+
+    drawStandingAnimal(leftRival, false, atm);
+    drawStandingAnimal(rightRival, false, atm);
+    drawStandingAnimal(selfAnimal, true, atm);
+
+    // 4. Foreground Ground Edge, Stratified Soil Mounds, Stones, Drifted Leaves & Particles
+    drawForegroundHoleEdges(atm);
+    drawStratifiedSoilMounds(atm);
+    drawClods(atm);
+    drawSettledLeaves(atm);
+    drawStones(atm, false);
+    drawCenterRipples();
+    drawGrassSubset(true, atm);
+    drawParticles(atm, false);
+    drawGallery(atm);
+    drawPlugs();
+    drawGems();
+    drawPetals();
+    drawCollection();
+    drawResetIcon();
+
+    if (resetFade > 0.001) {
+      ctx.fillStyle = `rgba(246, 242, 232, ${clamp(resetFade, 0, 1).toFixed(3)})`;
+      ctx.fillRect(0, 0, W, H);
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
