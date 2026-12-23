@@ -1,0 +1,4006 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<title></title>
+<style>
+  * {
+    box-sizing: border-box;
+    margin: 0;
+    padding: 0;
+    -webkit-user-select: none;
+    user-select: none;
+    -webkit-touch-callout: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  html, body {
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background-color: #847a6c;
+    touch-action: none;
+    overscroll-behavior: none;
+    position: fixed;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas {
+    display: block;
+    touch-action: none;
+    box-shadow: 0 0 48px rgba(26, 20, 14, 0.32);
+  }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  'use strict';
+
+  // ============================================================================
+  // 1. SPATIAL DIMENSIONS & PHYSICAL CONSTANTS (1.0m = 72px)
+  // ============================================================================
+  const W = 1366;
+  const H = 1024;
+  const M2PX = 72.0;
+
+  // Plaza, Raised Curb & Outer Finger-Width Margin
+  const MARGIN_PX = 46;                 // Outer touchable stone surround (~finger width)
+  const CURB_PX = 12;                   // Prominent raised stone curb frame
+  const PLAZA_X0 = MARGIN_PX + CURB_PX; // 58
+  const PLAZA_Y0 = MARGIN_PX + CURB_PX; // 58
+  const PLAZA_W = 1250;                 // 17.37m
+  const PLAZA_H = 908;                  // 12.62m
+  const PLAZA_X1 = PLAZA_X0 + PLAZA_W;  // 1308
+  const PLAZA_Y1 = PLAZA_Y0 + PLAZA_H;  // 966
+  const COURSE_PX = 1.20 * M2PX;        // 86.4px nominal stone course scale
+
+  // Wind Zones
+  const R_WIND = 2.40 * M2PX;           // 172.8px radial wind reach
+  const R_PIN = 0.48 * M2PX;            // 34.56px direct-under pinning zone
+  const R_PEAK_START = 0.62 * M2PX;     // 44.64px peak thrust plateau start
+  const R_PEAK_END = 1.35 * M2PX;       // 97.20px main blowing band outer edge
+
+  // Large Focal Bag in Top-Right Corner (Scaled up 1.4x+ as primary visual anchor)
+  const BAG_CX = PLAZA_X1 - 154;        // 1154 (generous room to swell into round belly)
+  const BAG_CY = PLAZA_Y0 + 154;        // 212
+  const DIR_X = -Math.SQRT1_2;          // 225 deg South-West toward plaza center
+  const DIR_Y = Math.SQRT1_2;
+  const TAN_X = Math.SQRT1_2;           // Orthogonal lip axis (NW -> SE)
+  const TAN_Y = Math.SQRT1_2;
+
+  const HALF_MOUTH = 76.0;              // 152px wide focal mouth opening
+  const R_VORTEX_BASE = 172.0;          // Wide suction fan reaching far outside the mouth
+  const R_ABSORB = 48.0;                // Absorption completion radius inside open oval
+
+  // Leaves & Environmental Dust Quantities
+  const TOTAL_LEAVES = 1200;
+  const TARGET_ABSORBED = 1194;         // 99.5% completion threshold (<= 6 remaining)
+  const MAX_DUST = 360;
+  const FOCUS_START = TOTAL_LEAVES * 0.92;
+  const FOCUS_FULL = TOTAL_LEAVES * 0.95;
+  let focusLight = 0;
+
+  // Clustering & Chain-Lock Constants
+  const CELL_SIZE = 0.45 * M2PX;        // 32.4px spatial grid cell
+  const R_CLUSTER = 0.45 * M2PX;        // 32.4px cluster radius
+  const R_CLUSTER_SQ = R_CLUSTER * R_CLUSTER;
+  const CLUSTER_MIN_COUNT = 8;          // >= 8 effective leaves within 0.45m
+  const R_CHAIN_MAX = 1.40 * M2PX;      // 100.8px chain lock propagation limit
+  const R_CHAIN_MAX_SQ = R_CHAIN_MAX * R_CHAIN_MAX;
+  const MAX_CHARGE = 1.85;              // Max stored pressure speed multiplier
+
+  const GRID_COLS = Math.ceil(W / CELL_SIZE) + 1;
+  const GRID_ROWS = Math.ceil(H / CELL_SIZE) + 1;
+  const GRID_TOTAL = GRID_COLS * GRID_ROWS;
+
+  // Deterministic PRNG (mulberry32)
+  function createPRNG(seed) {
+    let a = seed >>> 0;
+    return function() {
+      a |= 0;
+      a = (a + 0x6D2B79F5) | 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+  const rand = createPRNG(20261224);
+
+  // ============================================================================
+  // 2. CANVAS SETUP & RESPONSIVE FIT
+  // ============================================================================
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d', { alpha: false });
+  let dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+  let cssWidth = W;
+  let cssHeight = H;
+
+  function resizeCanvas() {
+    dpr = Math.min(window.devicePixelRatio || 1, 2.0);
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const scale = Math.min(vw / W, vh / H);
+    cssWidth = Math.round(W * scale);
+    cssHeight = Math.round(H * scale);
+    canvas.style.width = cssWidth + 'px';
+    canvas.style.height = cssHeight + 'px';
+    const targetW = Math.round(W * dpr);
+    const targetH = Math.round(H * dpr);
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+  window.addEventListener('resize', resizeCanvas);
+  window.addEventListener('orientationchange', () => setTimeout(resizeCanvas, 60));
+  resizeCanvas();
+
+  const preventDefault = (e) => { if (e.cancelable) e.preventDefault(); };
+  document.addEventListener('touchstart', preventDefault, { passive: false });
+  document.addEventListener('touchmove', preventDefault, { passive: false });
+  document.addEventListener('gesturestart', preventDefault, { passive: false });
+  document.addEventListener('gesturechange', preventDefault, { passive: false });
+  document.addEventListener('gestureend', preventDefault, { passive: false });
+  document.addEventListener('contextmenu', preventDefault, { passive: false });
+  document.addEventListener('selectstart', preventDefault, { passive: false });
+  document.addEventListener('wheel', preventDefault, { passive: false });
+
+  // ============================================================================
+  // 3. PROCEDURAL WEB AUDIO ENGINE (NO EXTERNAL ASSETS)
+  // ============================================================================
+  let audioCtx = null;
+  let audioReady = false;
+  let windGainNode = null;
+  let windFilterMain = null;
+  let windFilterLow = null;
+  let windLowGain = null;
+  let rustleGainNode = null;
+  let rustleFilter = null;
+  let vortexGainNode = null;
+  let vortexFilter = null;
+  let courtyardGain = null;
+  let noiseBufferSmooth = null;
+  let noiseBufferGrain = null;
+  let lastPlumpSoundTime = 0;
+
+  function initAudio() {
+    if (audioReady) {
+      if (audioCtx && audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+      return;
+    }
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    try {
+      audioCtx = new AC();
+      if (audioCtx.state === 'suspended') {
+        audioCtx.resume().catch(() => {});
+      }
+
+      const sr = audioCtx.sampleRate;
+      const len = Math.floor(sr * 3.0);
+      const arng = createPRNG(9876543);
+
+      noiseBufferSmooth = audioCtx.createBuffer(1, len, sr);
+      const dSmooth = noiseBufferSmooth.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0;
+      for (let i = 0; i < len; i++) {
+        const w = arng() * 2 - 1;
+        b0 = 0.997 * b0 + w * 0.029;
+        b1 = 0.985 * b1 + w * 0.032;
+        b2 = 0.950 * b2 + w * 0.048;
+        b3 = 0.850 * b3 + w * 0.075;
+        dSmooth[i] = (b0 + b1 + b2 + b3 + w * 0.14) * 1.45;
+      }
+
+      noiseBufferGrain = audioCtx.createBuffer(1, len, sr);
+      const dGrain = noiseBufferGrain.getChannelData(0);
+      let env = 0;
+      for (let i = 0; i < len; i++) {
+        if (arng() < 0.014) {
+          env = 0.35 + arng() * 0.65;
+        } else {
+          env *= 0.9955;
+        }
+        const raw = arng() * 2 - 1;
+        dGrain[i] = raw * (0.18 + env * 0.82);
+      }
+
+      const master = audioCtx.createGain();
+      courtyardGain = master;
+      master.gain.value = 0.84;
+      master.connect(audioCtx.destination);
+
+      // 1) Continuous Wind Voice
+      const windSrc = audioCtx.createBufferSource();
+      windSrc.buffer = noiseBufferSmooth;
+      windSrc.loop = true;
+
+      windFilterMain = audioCtx.createBiquadFilter();
+      windFilterMain.type = 'bandpass';
+      windFilterMain.frequency.value = 360;
+      windFilterMain.Q.value = 0.85;
+
+      windFilterLow = audioCtx.createBiquadFilter();
+      windFilterLow.type = 'bandpass';
+      windFilterLow.frequency.value = 115;
+      windFilterLow.Q.value = 2.4;
+
+      windLowGain = audioCtx.createGain();
+      windLowGain.gain.value = 0.0;
+
+      windGainNode = audioCtx.createGain();
+      windGainNode.gain.value = 0.0;
+
+      windSrc.connect(windFilterMain);
+      windFilterMain.connect(windGainNode);
+      windSrc.connect(windFilterLow);
+      windFilterLow.connect(windLowGain);
+      windLowGain.connect(windGainNode);
+      windGainNode.connect(master);
+      windSrc.start();
+
+      // 2) Dry Leaf Avalanche / Rustle Voice
+      const rustleSrc = audioCtx.createBufferSource();
+      rustleSrc.buffer = noiseBufferGrain;
+      rustleSrc.loop = true;
+
+      const rustleHP = audioCtx.createBiquadFilter();
+      rustleHP.type = 'highpass';
+      rustleHP.frequency.value = 620;
+
+      rustleFilter = audioCtx.createBiquadFilter();
+      rustleFilter.type = 'bandpass';
+      rustleFilter.frequency.value = 2100;
+      rustleFilter.Q.value = 0.75;
+
+      rustleGainNode = audioCtx.createGain();
+      rustleGainNode.gain.value = 0.0;
+
+      rustleSrc.connect(rustleHP);
+      rustleHP.connect(rustleFilter);
+      rustleFilter.connect(rustleGainNode);
+      rustleGainNode.connect(master);
+      rustleSrc.start();
+
+      // 3) Mouth Suction Vortex Voice
+      const vortexSrc = audioCtx.createBufferSource();
+      vortexSrc.buffer = noiseBufferSmooth;
+      vortexSrc.loop = true;
+
+      vortexFilter = audioCtx.createBiquadFilter();
+      vortexFilter.type = 'bandpass';
+      vortexFilter.frequency.value = 420;
+      vortexFilter.Q.value = 2.2;
+
+      vortexGainNode = audioCtx.createGain();
+      vortexGainNode.gain.value = 0.0;
+
+      vortexSrc.connect(vortexFilter);
+      vortexFilter.connect(vortexGainNode);
+      vortexGainNode.connect(master);
+      vortexSrc.start();
+
+      audioReady = true;
+    } catch (_) {
+      audioReady = false;
+    }
+  }
+
+  function triggerWindLandingPuff() {
+    if (!audioReady || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBufferSmooth;
+    src.loop = true;
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 1.1;
+    bp.frequency.setValueAtTime(560, now);
+    bp.frequency.exponentialRampToValueAtTime(250, now + 0.22);
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(0.14, now + 0.025);
+    g.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(audioCtx.destination);
+    src.start(now, (now * 0.7) % 1.8);
+    src.stop(now + 0.26);
+  }
+
+  function triggerBagSwallowSound(bagRatio, countBurst) {
+    if (!audioReady || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    if (now - lastPlumpSoundTime < 0.032) return;
+    lastPlumpSoundTime = now;
+
+    const baseFreq = 196 - bagRatio * 78;
+    const osc = audioCtx.createOscillator();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(baseFreq * 0.76, now);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.28, now + 0.038);
+    osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.60, now + 0.20);
+
+    const lp = audioCtx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.value = 390 - bagRatio * 95;
+
+    const amp = Math.min(0.21, 0.088 + countBurst * 0.018);
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.001, now);
+    g.gain.linearRampToValueAtTime(amp, now + 0.018);
+    g.gain.exponentialRampToValueAtTime(0.0008, now + 0.22);
+
+    osc.connect(lp);
+    lp.connect(g);
+    g.connect(audioCtx.destination);
+    osc.start(now);
+    osc.stop(now + 0.24);
+
+    const nSrc = audioCtx.createBufferSource();
+    nSrc.buffer = noiseBufferGrain;
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.frequency.setValueAtTime(920 - bagRatio * 260, now);
+    bp.Q.value = 1.25;
+    const ng = audioCtx.createGain();
+    ng.gain.setValueAtTime(0.001, now);
+    ng.gain.linearRampToValueAtTime(amp * 0.62, now + 0.014);
+    ng.gain.exponentialRampToValueAtTime(0.0008, now + 0.13);
+
+    nSrc.connect(bp);
+    bp.connect(ng);
+    ng.connect(audioCtx.destination);
+    nSrc.start(now, (now * 1.3) % 2.1);
+    nSrc.stop(now + 0.15);
+  }
+
+  function playEndingCinchSound() {
+    if (!audioReady || !audioCtx) return;
+    const now = audioCtx.currentTime;
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = noiseBufferGrain;
+    src.loop = true;
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 2.6;
+    bp.frequency.setValueAtTime(360, now + 0.15);
+    bp.frequency.exponentialRampToValueAtTime(790, now + 0.95);
+
+    const g = audioCtx.createGain();
+    g.gain.setValueAtTime(0.0005, now);
+    g.gain.linearRampToValueAtTime(0.09, now + 0.35);
+    g.gain.linearRampToValueAtTime(0.11, now + 0.80);
+    g.gain.exponentialRampToValueAtTime(0.0005, now + 1.15);
+
+    src.connect(bp);
+    bp.connect(g);
+    g.connect(audioCtx.destination);
+    src.start(now, 0.2);
+    src.stop(now + 1.2);
+
+    const osc = audioCtx.createOscillator();
+    osc.type = 'sine';
+    osc.frequency.setValueAtTime(112, now + 1.18);
+    osc.frequency.exponentialRampToValueAtTime(58, now + 1.56);
+    const og = audioCtx.createGain();
+    og.gain.setValueAtTime(0.0005, now + 1.18);
+    og.gain.linearRampToValueAtTime(0.16, now + 1.22);
+    og.gain.exponentialRampToValueAtTime(0.0005, now + 1.64);
+    osc.connect(og);
+    og.connect(audioCtx.destination);
+    osc.start(now + 1.18);
+    osc.stop(now + 1.68);
+  }
+
+  function playEndingChordAndBreeze() {
+    if (!audioReady || !audioCtx) return;
+    const now = audioCtx.currentTime;
+
+    const bSrc = audioCtx.createBufferSource();
+    bSrc.buffer = noiseBufferSmooth;
+    bSrc.loop = true;
+    const bp = audioCtx.createBiquadFilter();
+    bp.type = 'bandpass';
+    bp.Q.value = 0.9;
+    bp.frequency.setValueAtTime(320, now);
+    bp.frequency.linearRampToValueAtTime(540, now + 1.2);
+    bp.frequency.linearRampToValueAtTime(280, now + 2.8);
+
+    const bg = audioCtx.createGain();
+    bg.gain.setValueAtTime(0.0005, now);
+    bg.gain.linearRampToValueAtTime(0.075, now + 0.9);
+    bg.gain.exponentialRampToValueAtTime(0.0005, now + 3.0);
+    bSrc.connect(bp);
+    bp.connect(bg);
+    bg.connect(audioCtx.destination);
+    bSrc.start(now);
+    bSrc.stop(now + 3.1);
+
+    const freqs = [293.66, 440.00, 659.25, 739.99, 880.00];
+    for (let i = 0; i < freqs.length; i++) {
+      const t0 = now + 0.35 + i * 0.11;
+      const osc1 = audioCtx.createOscillator();
+      const osc2 = audioCtx.createOscillator();
+      osc1.type = 'sine';
+      osc2.type = 'triangle';
+      osc1.frequency.value = freqs[i];
+      osc2.frequency.value = freqs[i] * 2.0;
+
+      const g1 = audioCtx.createGain();
+      const g2 = audioCtx.createGain();
+      const peak = 0.068 / (1 + i * 0.18);
+
+      g1.gain.setValueAtTime(0.0001, t0);
+      g1.gain.linearRampToValueAtTime(peak, t0 + 0.08);
+      g1.gain.exponentialRampToValueAtTime(0.0001, t0 + 4.1);
+
+      g2.gain.setValueAtTime(0.0001, t0);
+      g2.gain.linearRampToValueAtTime(peak * 0.14, t0 + 0.05);
+      g2.gain.exponentialRampToValueAtTime(0.0001, t0 + 2.2);
+
+      osc1.connect(g1);
+      g1.connect(audioCtx.destination);
+      osc2.connect(g2);
+      g2.connect(audioCtx.destination);
+
+      osc1.start(t0);
+      osc1.stop(t0 + 4.2);
+      osc1.onended = null;
+      osc2.start(t0);
+      osc2.stop(t0 + 2.3);
+    }
+  }
+
+  function updateContinuousAudio(isPressing, holdTime, pointerSpeed, movingEnergy, clusterMassRatio, activeSwirlCount, vortexBoost) {
+    if (!audioReady || !audioCtx) return;
+    const now = audioCtx.currentTime;
+    // Leave the discrete cloth, cinch and chord sounds clear above the quieter air.
+    courtyardGain.gain.setTargetAtTime(0.84 * (1 - 0.22 * focusLight), now, 0.35);
+
+    let targetWindGain = 0;
+    let targetWindFreq = 340;
+    let targetLowGain = 0;
+
+    if (isPressing && !endingActive) {
+      const stage3Factor = Math.max(0, Math.min(1, (holdTime - 1.5) / 1.5));
+      const stage4Factor = Math.max(0, Math.min(1, (holdTime - 3.5) / 1.2));
+      const dragMod = Math.min(180, pointerSpeed * 0.18);
+      targetWindGain = 0.11 + stage3Factor * 0.045 + stage4Factor * 0.02;
+      targetWindFreq = 330 + stage3Factor * 95 + dragMod;
+      targetLowGain = stage3Factor * 0.55 + stage4Factor * 0.25;
+    }
+
+    windGainNode.gain.setTargetAtTime(targetWindGain, now, 0.045);
+    windFilterMain.frequency.setTargetAtTime(targetWindFreq, now, 0.06);
+    windLowGain.gain.setTargetAtTime(targetLowGain, now, 0.08);
+
+    const normEnergy = Math.min(1.0, movingEnergy / 22000);
+    const targetRustle = Math.pow(normEnergy, 0.72) * (0.14 + clusterMassRatio * 0.12);
+    const targetRustleFreq = 1650 + normEnergy * 1100 - clusterMassRatio * 320;
+    rustleGainNode.gain.setTargetAtTime(endingActive && endingTimer > 3.6 ? 0 : targetRustle, now, 0.045);
+    rustleFilter.frequency.setTargetAtTime(Math.max(900, targetRustleFreq), now, 0.06);
+
+    const swirlRatio = Math.min(1.0, activeSwirlCount / 16);
+    const targetVortex = endingActive ? 0 : entranceOpen() *
+      (0.018 + swirlRatio * 0.12 + vortexBoost * 0.06 + eddyStrength * 0.055);
+    const targetVortexFreq = 375 + vortexBoost * 210 + swirlRatio * 95 + eddyStrength * 145;
+    vortexGainNode.gain.setTargetAtTime(targetVortex, now, 0.06);
+    vortexFilter.frequency.setTargetAtTime(targetVortexFreq, now, 0.06);
+  }
+
+  // ============================================================================
+  // 4. PRE-RENDERED WARM TRAVERTINE STONE PLAZA, STEP CURB & 3-TIER LEAF SPRITES
+  // ============================================================================
+  const stoneBaseCanvas = document.createElement('canvas');
+  const curbFrameCanvas = document.createElement('canvas');
+  const moundShadowStamp = document.createElement('canvas');
+  const PR_SCALE = 2;
+  stoneBaseCanvas.width = W * PR_SCALE;
+  stoneBaseCanvas.height = H * PR_SCALE;
+  curbFrameCanvas.width = W * PR_SCALE;
+  curbFrameCanvas.height = H * PR_SCALE;
+  moundShadowStamp.width = 128;
+  moundShadowStamp.height = 128;
+
+  // Store mortar joint mask during authentic running-bond stone baking
+  const SURF_CELL = 4;
+  const SURF_W = Math.ceil(PLAZA_W / SURF_CELL);
+  const SURF_H = Math.ceil(PLAZA_H / SURF_CELL);
+  const SURF_LEN = SURF_W * SURF_H;
+  const jointMask = new Float32Array(SURF_LEN);
+
+  function drawRoundedRectPath(g, x, y, w, h, r) {
+    const cr = Math.min(r, w * 0.5, h * 0.5);
+    g.beginPath();
+    g.moveTo(x + cr, y);
+    g.lineTo(x + w - cr, y);
+    g.quadraticCurveTo(x + w, y, x + w, y + cr);
+    g.lineTo(x + w, y + h - cr);
+    g.quadraticCurveTo(x + w, y + h, x + w - cr, y + h);
+    g.lineTo(x + cr, y + h);
+    g.quadraticCurveTo(x, y + h, x, y + h - cr);
+    g.lineTo(x, y + cr);
+    g.quadraticCurveTo(x, y, x + cr, y);
+    g.closePath();
+  }
+
+  function markJointLineInMask(x0, y0, x1, y1) {
+    const gx0 = Math.max(0, Math.floor((Math.min(x0, x1) - 3 - PLAZA_X0) / SURF_CELL));
+    const gx1 = Math.min(SURF_W - 1, Math.ceil((Math.max(x0, x1) + 3 - PLAZA_X0) / SURF_CELL));
+    const gy0 = Math.max(0, Math.floor((Math.min(y0, y1) - 3 - PLAZA_Y0) / SURF_CELL));
+    const gy1 = Math.min(SURF_H - 1, Math.ceil((Math.max(y0, y1) + 3 - PLAZA_Y0) / SURF_CELL));
+    const isHoriz = Math.abs(y1 - y0) < 1;
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const py = PLAZA_Y0 + (gy + 0.5) * SURF_CELL;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const px = PLAZA_X0 + (gx + 0.5) * SURF_CELL;
+        const dist = isHoriz ? Math.abs(py - y0) : Math.abs(px - x0);
+        if (dist < 3.0) {
+          const idx = gy * SURF_W + gx;
+          const val = 1.0 - dist / 3.0;
+          if (val > jointMask[idx]) jointMask[idx] = val;
+        }
+      }
+    }
+  }
+
+  function buildArchitecturalPlaza() {
+    const srng = createPRNG(20260815);
+    const sctx = stoneBaseCanvas.getContext('2d');
+    sctx.scale(PR_SCALE, PR_SCALE);
+
+    // 1) Lower Outer Margin Surround (Warm Dressed Courtyard Border Stone)
+    const outerGrad = sctx.createLinearGradient(0, 0, W, H);
+    outerGrad.addColorStop(0.0, '#a29685');
+    outerGrad.addColorStop(0.5, '#968a79');
+    outerGrad.addColorStop(1.0, '#897d6d');
+    sctx.fillStyle = outerGrad;
+    sctx.fillRect(0, 0, W, H);
+
+    // Outer margin block joints & natural stone grain
+    sctx.strokeStyle = 'rgba(64, 56, 46, 0.34)';
+    sctx.lineWidth = 1.4;
+    for (let x = 96; x < W - 40; x += 116) {
+      sctx.beginPath();
+      sctx.moveTo(x, 0); sctx.lineTo(x, MARGIN_PX);
+      sctx.moveTo(x + 34, H - MARGIN_PX); sctx.lineTo(x + 34, H);
+      sctx.stroke();
+    }
+    for (let y = 88; y < H - 40; y += 112) {
+      sctx.beginPath();
+      sctx.moveTo(0, y); sctx.lineTo(MARGIN_PX, y);
+      sctx.moveTo(W - MARGIN_PX, y + 28); sctx.lineTo(W, y + 28);
+      sctx.stroke();
+    }
+    for (let i = 0; i < 4600; i++) {
+      const gx = srng() * W;
+      const gy = srng() * H;
+      if (gx > MARGIN_PX && gx < W - MARGIN_PX && gy > MARGIN_PX && gy < H - MARGIN_PX) continue;
+      sctx.fillStyle = srng() > 0.5 ? 'rgba(250, 240, 222, 0.14)' : 'rgba(56, 48, 38, 0.13)';
+      sctx.fillRect(gx, gy, 1.7, 1.7);
+    }
+
+    // 2) Warm Natural Travertine / Honey-Buff Flagstone Plaza (Fix 3: Non-uniform warm stone!)
+    sctx.save();
+    sctx.beginPath();
+    sctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    sctx.clip();
+
+    // Recessed warm earthy sand-mortar bed
+    sctx.fillStyle = '#998c79';
+    sctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+
+    // Running-bond staggered stone courses with varied block widths & course heights
+    const joint = 2.8;
+    let curY = PLAZA_Y0;
+    let rowIdx = 0;
+
+    while (curY < PLAZA_Y1) {
+      const rowH = Math.min(
+        PLAZA_Y1 - curY,
+        rowIdx % 3 === 0 ? 92 : (rowIdx % 3 === 1 ? 80 : 86)
+      );
+      if (curY + rowH < PLAZA_Y1 - 2) {
+        markJointLineInMask(PLAZA_X0, curY + rowH, PLAZA_X1, curY + rowH);
+      }
+
+      // Stagger horizontal start offset for authentic running-bond ashlar masonry
+      let curX = PLAZA_X0 - ((rowIdx * 47) % 82);
+      while (curX < PLAZA_X1) {
+        const rawW = 76 + Math.floor(srng() * 44); // 76px ~ 120px varied stone slabs
+        const xStart = Math.max(PLAZA_X0, curX);
+        const xEnd = Math.min(PLAZA_X1, curX + rawW);
+        const bw = xEnd - xStart;
+
+        if (xEnd < PLAZA_X1 - 2 && xEnd > PLAZA_X0 + 2) {
+          markJointLineInMask(xEnd, curY, xEnd, curY + rowH);
+        }
+
+        if (bw > 8 && rowH > 8) {
+          const sx = xStart + joint * 0.5;
+          const sy = curY + joint * 0.5;
+          const sw = bw - joint;
+          const sh = rowH - joint;
+
+          // Warm travertine / sandstone mineral palette (oat, honey-buff, warm ochre, soft limestone)
+          // Carefully tuned around L~82% so all 5 autumn leaf colors + shadows pop sharply!
+          const tonePick = srng();
+          let baseR, baseG, baseB;
+          if (tonePick < 0.34) {
+            // Warm honey-buff limestone
+            baseR = 223; baseG = 211; baseB = 190;
+          } else if (tonePick < 0.66) {
+            // Soft oat travertine
+            baseR = 217; baseG = 207; baseB = 189;
+          } else if (tonePick < 0.86) {
+            // Sun-warmed sandstone cream
+            baseR = 227; baseG = 215; baseB = 194;
+          } else {
+            // Subtle warm-taupe mineral stone
+            baseR = 211; baseG = 201; baseB = 183;
+          }
+          const delta = (srng() - 0.5) * 8;
+          const r0 = Math.round(baseR + delta);
+          const g0 = Math.round(baseG + delta * 0.92);
+          const b0 = Math.round(baseB + delta * 0.82);
+
+          // Subtle diagonal stone face wash across each individual block
+          const slabGrad = sctx.createLinearGradient(sx, sy, sx + sw, sy + sh);
+          slabGrad.addColorStop(0.0, `rgb(${Math.min(242, r0 + 5)}, ${Math.min(234, g0 + 5)}, ${Math.min(216, b0 + 4)})`);
+          slabGrad.addColorStop(0.6, `rgb(${r0}, ${g0}, ${b0})`);
+          slabGrad.addColorStop(1.0, `rgb(${r0 - 6}, ${g0 - 6}, ${b0 - 6})`);
+
+          drawRoundedRectPath(sctx, sx, sy, sw, sh, 3.2);
+          sctx.fillStyle = slabGrad;
+          sctx.fill();
+
+          // Dressed top-left sunlit chamfer & bottom-right recessed shadow edge
+          sctx.save();
+          sctx.clip();
+
+          sctx.strokeStyle = 'rgba(255, 248, 234, 0.52)';
+          sctx.lineWidth = 1.6;
+          sctx.beginPath();
+          sctx.moveTo(sx, sy + sh);
+          sctx.lineTo(sx, sy);
+          sctx.lineTo(sx + sw, sy);
+          sctx.stroke();
+
+          sctx.strokeStyle = 'rgba(112, 98, 80, 0.36)';
+          sctx.lineWidth = 1.7;
+          sctx.beginPath();
+          sctx.moveTo(sx + sw, sy);
+          sctx.lineTo(sx + sw, sy + sh);
+          sctx.lineTo(sx, sy + sh);
+          sctx.stroke();
+
+          // Subtle natural travertine sedimentary veins & mineral speckles
+          if (srng() < 0.55) {
+            sctx.strokeStyle = srng() > 0.5
+              ? 'rgba(248, 239, 220, 0.22)'
+              : 'rgba(168, 152, 128, 0.14)';
+            sctx.lineWidth = 1.2 + srng() * 1.4;
+            sctx.beginPath();
+            const vy = sy + sh * (0.25 + srng() * 0.5);
+            sctx.moveTo(sx + 4, vy);
+            sctx.quadraticCurveTo(sx + sw * 0.5, vy + (srng() - 0.5) * 8, sx + sw - 4, vy + (srng() - 0.5) * 5);
+            sctx.stroke();
+          }
+
+          const grainCount = Math.floor((sw * sh) / 210);
+          for (let g = 0; g < grainCount; g++) {
+            const px = sx + 3 + srng() * (sw - 6);
+            const py = sy + 3 + srng() * (sh - 6);
+            const sz = 0.9 + srng() * 1.5;
+            sctx.fillStyle = srng() > 0.46
+              ? 'rgba(255, 249, 236, 0.25)'
+              : 'rgba(138, 122, 102, 0.15)';
+            sctx.fillRect(px, py, sz, sz);
+          }
+
+          sctx.restore();
+        }
+        curX += rawW;
+      }
+      curY += rowH;
+      rowIdx++;
+    }
+
+    // Soft Natural Courtyard Sunlight Pools & Perimeter Ambient Grounding (Fix 3: 柔らかな日差し)
+    const sunPool1 = sctx.createRadialGradient(420, 340, 40, 460, 390, 640);
+    sunPool1.addColorStop(0.0, 'rgba(255, 248, 226, 0.22)');
+    sunPool1.addColorStop(0.55, 'rgba(255, 245, 216, 0.10)');
+    sunPool1.addColorStop(1.0, 'rgba(255, 242, 206, 0.0)');
+    sctx.fillStyle = sunPool1;
+    sctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+
+    const sunPool2 = sctx.createRadialGradient(920, 620, 30, 900, 610, 520);
+    sunPool2.addColorStop(0.0, 'rgba(255, 247, 222, 0.17)');
+    sunPool2.addColorStop(0.6, 'rgba(255, 244, 212, 0.07)');
+    sunPool2.addColorStop(1.0, 'rgba(255, 242, 206, 0.0)');
+    sctx.fillStyle = sunPool2;
+    sctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+
+    // Subtle inner curb base ambient occlusion along all 4 stone walls
+    const aoTop = sctx.createLinearGradient(0, PLAZA_Y0, 0, PLAZA_Y0 + 10);
+    aoTop.addColorStop(0, 'rgba(54, 44, 32, 0.22)');
+    aoTop.addColorStop(1, 'rgba(54, 44, 32, 0.0)');
+    sctx.fillStyle = aoTop;
+    sctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, 10);
+
+    const aoLeft = sctx.createLinearGradient(PLAZA_X0, 0, PLAZA_X0 + 10, 0);
+    aoLeft.addColorStop(0, 'rgba(54, 44, 32, 0.22)');
+    aoLeft.addColorStop(1, 'rgba(54, 44, 32, 0.0)');
+    sctx.fillStyle = aoLeft;
+    sctx.fillRect(PLAZA_X0, PLAZA_Y0, 10, PLAZA_H);
+
+    const aoBottom = sctx.createLinearGradient(0, PLAZA_Y1 - 7, 0, PLAZA_Y1);
+    aoBottom.addColorStop(0, 'rgba(54, 44, 32, 0.0)');
+    aoBottom.addColorStop(1, 'rgba(54, 44, 32, 0.16)');
+    sctx.fillStyle = aoBottom;
+    sctx.fillRect(PLAZA_X0, PLAZA_Y1 - 7, PLAZA_W, 7);
+
+    const aoRight = sctx.createLinearGradient(PLAZA_X1 - 7, 0, PLAZA_X1, 0);
+    aoRight.addColorStop(0, 'rgba(54, 44, 32, 0.0)');
+    aoRight.addColorStop(1, 'rgba(54, 44, 32, 0.16)');
+    sctx.fillStyle = aoRight;
+    sctx.fillRect(PLAZA_X1 - 7, PLAZA_Y0, 7, PLAZA_H);
+
+    sctx.restore();
+
+    // 3) Elevated Stone Curb Frame + Outer Step Drop Shadow (Fix 3: 縁の段差影)
+    const cctx = curbFrameCanvas.getContext('2d');
+    cctx.scale(PR_SCALE, PR_SCALE);
+
+    const cx0 = MARGIN_PX;
+    const cy0 = MARGIN_PX;
+    const cw = W - MARGIN_PX * 2;
+    const ch = H - MARGIN_PX * 2;
+
+    // Outer step shadow cast by raised Bottom & Right curbs onto the lower outer surround margin
+    const outShB = cctx.createLinearGradient(0, cy0 + ch, 0, cy0 + ch + 15);
+    outShB.addColorStop(0.0, 'rgba(32, 25, 16, 0.34)');
+    outShB.addColorStop(0.5, 'rgba(32, 25, 16, 0.14)');
+    outShB.addColorStop(1.0, 'rgba(32, 25, 16, 0.0)');
+    cctx.fillStyle = outShB;
+    cctx.fillRect(cx0 + 6, cy0 + ch, cw - 2, 15);
+
+    const outShR = cctx.createLinearGradient(cx0 + cw, 0, cx0 + cw + 15, 0);
+    outShR.addColorStop(0.0, 'rgba(32, 25, 16, 0.34)');
+    outShR.addColorStop(0.5, 'rgba(32, 25, 16, 0.14)');
+    outShR.addColorStop(1.0, 'rgba(32, 25, 16, 0.0)');
+    cctx.fillStyle = outShR;
+    cctx.fillRect(cx0 + cw, cy0 + 6, 15, ch + 6);
+
+    // Raised 12px stone coping blocks
+    cctx.save();
+    cctx.beginPath();
+    cctx.rect(cx0, cy0, cw, ch);
+    cctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    cctx.clip('evenodd');
+
+    const curbGrad = cctx.createLinearGradient(cx0, cy0, cx0 + cw, cy0 + ch);
+    curbGrad.addColorStop(0.0, '#e8ddca');
+    curbGrad.addColorStop(0.5, '#dcd0bc');
+    curbGrad.addColorStop(1.0, '#cbbda7');
+    cctx.fillStyle = curbGrad;
+    cctx.fillRect(cx0, cy0, cw, ch);
+
+    cctx.strokeStyle = 'rgba(96, 84, 68, 0.48)';
+    cctx.lineWidth = 1.4;
+    const blockStep = 104;
+    for (let x = cx0 + blockStep; x < cx0 + cw - 24; x += blockStep) {
+      cctx.beginPath();
+      cctx.moveTo(x, cy0); cctx.lineTo(x, PLAZA_Y0);
+      cctx.moveTo(x, PLAZA_Y1); cctx.lineTo(x, cy0 + ch);
+      cctx.stroke();
+    }
+    for (let y = cy0 + blockStep; y < cy0 + ch - 24; y += blockStep) {
+      cctx.beginPath();
+      cctx.moveTo(cx0, y); cctx.lineTo(PLAZA_X0, y);
+      cctx.moveTo(PLAZA_X1, y); cctx.lineTo(cx0 + cw, y);
+      cctx.stroke();
+    }
+    // Mitered corner stones
+    cctx.beginPath();
+    cctx.moveTo(cx0, cy0); cctx.lineTo(PLAZA_X0, PLAZA_Y0);
+    cctx.moveTo(cx0 + cw, cy0); cctx.lineTo(PLAZA_X1, PLAZA_Y0);
+    cctx.moveTo(cx0, cy0 + ch); cctx.lineTo(PLAZA_X0, PLAZA_Y1);
+    cctx.moveTo(cx0 + cw, cy0 + ch); cctx.lineTo(PLAZA_X1, PLAZA_Y1);
+    cctx.stroke();
+    cctx.restore();
+
+    // Sculpted 3D highlights & riser shadows on the 12px raised stone curb
+    cctx.lineWidth = 2.0;
+    cctx.strokeStyle = 'rgba(255, 251, 240, 0.86)';
+    cctx.beginPath();
+    cctx.moveTo(cx0, cy0 + ch); cctx.lineTo(cx0, cy0); cctx.lineTo(cx0 + cw, cy0);
+    cctx.stroke();
+
+    cctx.strokeStyle = 'rgba(72, 62, 48, 0.72)';
+    cctx.beginPath();
+    cctx.moveTo(cx0 + cw, cy0); cctx.lineTo(cx0 + cw, cy0 + ch); cctx.lineTo(cx0, cy0 + ch);
+    cctx.stroke();
+
+    // Inner step vertical wall riser (shaded on Top & Left, sunlit on Bottom & Right)
+    cctx.lineWidth = 2.2;
+    cctx.strokeStyle = 'rgba(74, 63, 49, 0.78)';
+    cctx.beginPath();
+    cctx.moveTo(PLAZA_X0, PLAZA_Y1); cctx.lineTo(PLAZA_X0, PLAZA_Y0); cctx.lineTo(PLAZA_X1, PLAZA_Y0);
+    cctx.stroke();
+
+    cctx.strokeStyle = 'rgba(255, 250, 238, 0.82)';
+    cctx.beginPath();
+    cctx.moveTo(PLAZA_X1, PLAZA_Y0); cctx.lineTo(PLAZA_X1, PLAZA_Y1); cctx.lineTo(PLAZA_X0, PLAZA_Y1);
+    cctx.stroke();
+
+    // 4) Soft Radial Mound Under-Shadow Stamp (for 3D dome volume under leaf piles)
+    const mctx = moundShadowStamp.getContext('2d');
+    const mg = mctx.createRadialGradient(64, 64, 6, 64, 64, 62);
+    mg.addColorStop(0.0, 'rgba(42, 28, 14, 0.25)');
+    mg.addColorStop(0.52, 'rgba(48, 32, 16, 0.12)');
+    mg.addColorStop(1.0, 'rgba(48, 32, 16, 0.0)');
+    mctx.fillStyle = mg;
+    mctx.fillRect(0, 0, 128, 128);
+  }
+  buildArchitecturalPlaza();
+
+  // Pre-render 4 clean broadleaf shapes x 5 vivid autumn colors x 3 elevation tiers (base/mid/crest)
+  const LEAF_COLORS = [
+    { shade: '#b96016', base: '#de7d24', light: '#f4a442', crest: '#ffc062', dark: '#7c3c0a', vein: '#ffd48c' }, // 0: 琥珀 (Amber)
+    { shade: '#c48d14', base: '#ebb224', light: '#fad250', crest: '#ffe375', dark: '#885e08', vein: '#fff0a4' }, // 1: 山吹 (Yamabuki)
+    { shade: '#cfa622', base: '#f2ca42', light: '#fce372', crest: '#fff199', dark: '#8f6f10', vein: '#fff9c4' }, // 2: 黄金 (Gold)
+    { shade: '#a2351e', base: '#ca4b30', light: '#e46d50', crest: '#f58b6e', dark: '#6d1f0e', vein: '#f9ae96' }, // 3: 茜 (Madder)
+    { shade: '#824420', base: '#a55c32', light: '#c4794c', crest: '#d89264', dark: '#572a10', vein: '#e5af88' }  // 4: 樺茶 (Birch Brown)
+  ];
+
+  const SPRITE_W = 36;
+  const SPRITE_H = 28;
+  const leafSprites = [];   // [shape * 15 + color * 3 + tier(0..2)]
+  const shadowSprites = []; // [shape]
+
+  function traceLeafShapePath(g, shapeType) {
+    g.beginPath();
+    if (shapeType === 0) {
+      g.moveTo(-10.5, 0);
+      g.bezierCurveTo(-9.5, -6.8, -1.5, -7.8, 5.5, -4.4);
+      g.bezierCurveTo(9.2, -2.5, 11.2, -0.8, 12.2, 0);
+      g.bezierCurveTo(11.2, 0.8, 9.2, 2.5, 5.5, 4.4);
+      g.bezierCurveTo(-1.5, 7.8, -9.5, 6.8, -10.5, 0);
+    } else if (shapeType === 1) {
+      g.moveTo(-11.5, 0);
+      g.bezierCurveTo(-7.5, -6.6, 6.5, -6.6, 11.8, 0);
+      g.bezierCurveTo(6.5, 6.6, -7.5, 6.6, -11.5, 0);
+    } else if (shapeType === 2) {
+      g.moveTo(-10.5, 0);
+      g.quadraticCurveTo(-3.5, -2.2, 3.8, -7.8);
+      g.bezierCurveTo(8.5, -9.2, 11.6, -5.0, 10.6, -1.3);
+      g.quadraticCurveTo(8.6, 0, 10.6, 1.3);
+      g.bezierCurveTo(11.6, 5.0, 8.5, 9.2, 3.8, 7.8);
+      g.quadraticCurveTo(-3.5, 2.2, -10.5, 0);
+    } else {
+      g.moveTo(-11.8, 0);
+      g.bezierCurveTo(-8.8, -5.4, -1.2, -5.8, 5.8, -2.8);
+      g.quadraticCurveTo(9.8, -1.1, 13.0, 0);
+      g.quadraticCurveTo(9.8, 1.1, 5.8, 2.8);
+      g.bezierCurveTo(-1.2, 5.8, -8.8, 5.4, -11.8, 0);
+    }
+    g.closePath();
+  }
+
+  function buildLeafSprites() {
+    for (let shape = 0; shape < 4; shape++) {
+      const sc = document.createElement('canvas');
+      sc.width = SPRITE_W * 2;
+      sc.height = SPRITE_H * 2;
+      const sg = sc.getContext('2d');
+      sg.scale(2, 2);
+      sg.translate(SPRITE_W * 0.5, SPRITE_H * 0.5);
+      sg.fillStyle = 'rgba(34, 23, 12, 0.44)';
+      traceLeafShapePath(sg, shape);
+      sg.fill();
+      shadowSprites.push(sc);
+
+      for (let col = 0; col < 5; col++) {
+        const pal = LEAF_COLORS[col];
+        // 3 elevation tiers: 0 = deep base layer, 1 = rich mid slope, 2 = sunlit pile crest / floating leaf
+        for (let tier = 0; tier < 3; tier++) {
+          const lc = document.createElement('canvas');
+          lc.width = SPRITE_W * 2;
+          lc.height = SPRITE_H * 2;
+          const lg = lc.getContext('2d');
+          lg.scale(2, 2);
+          lg.translate(SPRITE_W * 0.5, SPRITE_H * 0.5);
+
+          lg.strokeStyle = pal.dark;
+          lg.lineWidth = 1.25;
+          lg.lineCap = 'round';
+          lg.beginPath();
+          lg.moveTo(-13.6, 0.2);
+          lg.quadraticCurveTo(-11.8, 0, -9.8, 0);
+          lg.stroke();
+
+          const grad = lg.createLinearGradient(-10, -7, 10, 7);
+          if (tier === 0) {
+            grad.addColorStop(0.0, pal.base);
+            grad.addColorStop(0.45, pal.shade);
+            grad.addColorStop(1.0, pal.dark);
+          } else if (tier === 1) {
+            grad.addColorStop(0.0, pal.light);
+            grad.addColorStop(0.55, pal.base);
+            grad.addColorStop(1.0, pal.shade);
+          } else {
+            grad.addColorStop(0.0, pal.crest);
+            grad.addColorStop(0.50, pal.light);
+            grad.addColorStop(1.0, pal.base);
+          }
+
+          traceLeafShapePath(lg, shape);
+          lg.fillStyle = grad;
+          lg.fill();
+
+          // Crisp dark-chestnut border so every leaf stands out clearly on warm stone & overlapping piles
+          lg.strokeStyle = pal.dark;
+          lg.lineWidth = tier === 2 ? 0.72 : 0.82;
+          lg.stroke();
+
+          lg.strokeStyle = pal.vein;
+          lg.globalAlpha = tier === 2 ? 0.66 : 0.48;
+          lg.lineWidth = 0.65;
+          if (shape === 2) {
+            for (let v = -2; v <= 2; v++) {
+              lg.beginPath();
+              lg.moveTo(-9.5, 0);
+              lg.quadraticCurveTo(0, v * 1.4, 8.8, v * 2.5);
+              lg.stroke();
+            }
+          } else {
+            lg.beginPath();
+            lg.moveTo(-10.0, 0);
+            lg.lineTo(10.2, 0);
+            lg.stroke();
+            lg.lineWidth = 0.5;
+            for (let k = -1; k <= 1; k++) {
+              const vx = k * 4.2 - 0.5;
+              const span = (1 - Math.abs(k) * 0.22) * 3.8;
+              lg.beginPath();
+              lg.moveTo(vx, 0);
+              lg.lineTo(vx + 2.8, -span);
+              lg.moveTo(vx, 0);
+              lg.lineTo(vx + 2.8, span);
+              lg.stroke();
+            }
+          }
+          lg.globalAlpha = 1.0;
+
+          leafSprites.push(lc);
+        }
+      }
+    }
+  }
+  buildLeafSprites();
+
+  // ============================================================================
+  // 5. STONE SURFACE ACCUMULATION GRID (Mortar-Groove Faint Streaks & Stage-4 Dry)
+  // ============================================================================
+  const dustField = new Float32Array(SURF_LEN);
+  const dryField = new Float32Array(SURF_LEN);
+  const sweptField = new Float32Array(SURF_LEN);
+  let paintedFocus = 0;
+
+  const surfaceCanvas = document.createElement('canvas');
+  surfaceCanvas.width = SURF_W;
+  surfaceCanvas.height = SURF_H;
+  const surfaceCtx = surfaceCanvas.getContext('2d');
+  const surfaceImg = surfaceCtx.createImageData(SURF_W, SURF_H);
+  const surfacePixels = surfaceImg.data;
+
+  function syncSurfaceTexture() {
+    paintedFocus = focusLight;
+    for (let i = 0; i < SURF_LEN; i++) {
+      const dust = dustField[i];
+      const dry = dryField[i];
+      const p = i * 4;
+
+      if (dry > 0.015 && dry >= dust * 0.6) {
+        surfacePixels[p] = 255;
+        surfacePixels[p + 1] = 251;
+        surfacePixels[p + 2] = 240;
+        surfacePixels[p + 3] = Math.min(42, (dry * 42) | 0);
+      } else if (dust > 0.02) {
+        // Faint warm golden-sand streak tucked strictly along stone mortar grooves
+        surfacePixels[p] = 204;
+        surfacePixels[p + 1] = 166;
+        surfacePixels[p + 2] = 96;
+        surfacePixels[p + 3] = Math.min(36, (dust * 36) | 0);
+      } else {
+        surfacePixels[p] = 0;
+        surfacePixels[p + 1] = 0;
+        surfacePixels[p + 2] = 0;
+        surfacePixels[p + 3] = 0;
+      }
+      // Keep the recessed seams and accumulated powder darker than the swept faces.
+      if (focusLight > 0 && dust < 0.02) {
+        const polish = focusLight * (12 + 39 * sweptField[i]) * (1 - jointMask[i] * 0.86);
+        surfacePixels[p] = 255;
+        surfacePixels[p + 1] = 252;
+        surfacePixels[p + 2] = 235;
+        surfacePixels[p + 3] += polish;
+      }
+    }
+    surfaceCtx.putImageData(surfaceImg, 0, 0);
+  }
+  syncSurfaceTexture();
+
+  // ============================================================================
+  // 6. LEAVES (1,200), AIRBORNE LIFT, INNER-BAG STACK & DUST MOTES (360)
+  // ============================================================================
+  const leafX = new Float32Array(TOTAL_LEAVES);
+  const leafY = new Float32Array(TOTAL_LEAVES);
+  const leafVX = new Float32Array(TOTAL_LEAVES);
+  const leafVY = new Float32Array(TOTAL_LEAVES);
+  const leafAngle = new Float32Array(TOTAL_LEAVES);
+  const leafOmega = new Float32Array(TOTAL_LEAVES);
+  const leafScaleX = new Float32Array(TOTAL_LEAVES);
+  const leafScaleY = new Float32Array(TOTAL_LEAVES);
+  const leafMass = new Float32Array(TOTAL_LEAVES);
+  const leafDrag = new Float32Array(TOTAL_LEAVES);
+  const leafFlutter = new Float32Array(TOTAL_LEAVES);
+  const leafCharge = new Float32Array(TOTAL_LEAVES);
+  const leafBurstTimer = new Float32Array(TOTAL_LEAVES);
+  const leafBurstDirX = new Float32Array(TOTAL_LEAVES);
+  const leafBurstDirY = new Float32Array(TOTAL_LEAVES);
+  const leafStackH = new Float32Array(TOTAL_LEAVES);     // 3D pile dome height (0..1)
+  const leafLift = new Float32Array(TOTAL_LEAVES);       // Wind airborne float height (0..1) - Fix 1
+  const leafVortexScale = new Float32Array(TOTAL_LEAVES);
+
+  const leafShape = new Uint8Array(TOTAL_LEAVES);
+  const leafColor = new Uint8Array(TOTAL_LEAVES);
+  const leafState = new Uint8Array(TOTAL_LEAVES);
+  const leafNeighbors = new Uint16Array(TOTAL_LEAVES);   // Boundary-compensated effective density
+  const leafRawNeighbors = new Uint16Array(TOTAL_LEAVES);
+  const leafIsCluster = new Uint8Array(TOTAL_LEAVES);
+  const leafLocked = new Uint8Array(TOTAL_LEAVES);
+  const leafWasLocked = new Uint8Array(TOTAL_LEAVES);
+  const leafDirectlyPinned = new Uint8Array(TOTAL_LEAVES);
+  const ridge = new Float32Array(TOTAL_LEAVES);
+  const trainTime = new Float32Array(TOTAL_LEAVES);
+  const eddyTime = new Float32Array(TOTAL_LEAVES);
+  const fallDelay = new Float32Array(TOTAL_LEAVES);
+  const fallDuration = new Float32Array(TOTAL_LEAVES);
+  const finds = [];
+
+  const gridHead = new Int32Array(GRID_TOTAL);
+  const gridNext = new Int32Array(TOTAL_LEAVES);
+  const gridCount = new Uint16Array(GRID_TOTAL);
+  const bfsQueue = new Int32Array(TOTAL_LEAVES);
+
+  // 10-tier Elevation Bucket Linked Lists for rich 3D Pile Mound & Overlap Shadow Rendering
+  const HEIGHT_TIERS = 10;
+  const tierHead = new Int32Array(HEIGHT_TIERS);
+  const tierNext = new Int32Array(TOTAL_LEAVES);
+  const throatList = new Int32Array(TOTAL_LEAVES);
+
+  let absorbedCount = 0;
+
+  // Vivid Absorbed Leaf Bouquet & Layers Visible Inside & Peeking Out of the Bag Mouth (Fix 2)
+  const MAX_INNER_LEAVES = 128;
+  const innerLeafSprite = new Uint8Array(MAX_INNER_LEAVES);
+  const innerLeafShape = new Uint8Array(MAX_INNER_LEAVES);
+  const innerLeafU = new Float32Array(MAX_INNER_LEAVES);
+  const innerLeafV = new Float32Array(MAX_INNER_LEAVES);
+  const innerLeafAng = new Float32Array(MAX_INNER_LEAVES);
+  const innerLeafScale = new Float32Array(MAX_INNER_LEAVES);
+  let innerLeafCount = 0;
+  let innerLeafWritePtr = 0;
+
+  function recordInnerBagLeaf(shape, color, latNorm, angle) {
+    const slot = innerLeafWritePtr;
+    innerLeafWritePtr = (innerLeafWritePtr + 1) % MAX_INNER_LEAVES;
+    if (innerLeafCount < MAX_INNER_LEAVES) innerLeafCount++;
+
+    // Use vivid mid/crest sprite tiers (tier 1 & 2) so leaves peeking from the dark bag mouth glow brightly!
+    const brightTier = (slot % 3 === 0) ? 1 : 2;
+    innerLeafSprite[slot] = shape * 15 + color * 3 + brightTier;
+    innerLeafShape[slot] = shape;
+    innerLeafV[slot] = Math.max(-0.90, Math.min(0.90, latNorm * 0.52 + (rand() - 0.5) * 0.92));
+    innerLeafU[slot] = rand();
+    innerLeafAng[slot] = angle + (rand() - 0.5) * 1.1;
+    innerLeafScale[slot] = 0.84 + rand() * 0.36;
+  }
+
+  function initLeaves(falling = false) {
+    absorbedCount = 0;
+    innerLeafCount = 0;
+    innerLeafWritePtr = 0;
+
+    // 6 natural leaf piles placed well clear of the larger top-right focal bag
+    const piles = [
+      { x: 560, y: 565, r: 76, count: 178 },
+      { x: 245, y: 785, r: 72, count: 164 },
+      { x: 285, y: 240, r: 66, count: 148 },
+      { x: 935, y: 790, r: 68, count: 152 },
+      { x: 615, y: 285, r: 62, count: 132 },
+      { x: 605, y: 830, r: 58, count: 116 }
+    ];
+
+    let idx = 0;
+    for (let p = 0; p < piles.length; p++) {
+      const pile = piles[p];
+      for (let k = 0; k < pile.count; k++) {
+        const ang = rand() * Math.PI * 2;
+        const rad = pile.r * Math.pow(rand(), 0.64);
+        const ex = Math.cos(ang) * rad * 1.08 + (rand() - 0.5) * 8;
+        const ey = Math.sin(ang) * rad * 0.94 + (rand() - 0.5) * 8;
+        setupSingleLeaf(idx++, pile.x + ex, pile.y + ey);
+      }
+    }
+
+    while (idx < TOTAL_LEAVES) {
+      let lx, ly;
+      if (idx < 1065) {
+        const pile = piles[idx % piles.length];
+        const ang = rand() * Math.PI * 2;
+        const rad = pile.r * (0.95 + rand() * 1.35);
+        lx = pile.x + Math.cos(ang) * rad;
+        ly = pile.y + Math.sin(ang) * rad;
+      } else {
+        lx = PLAZA_X0 + 35 + rand() * (PLAZA_W - 70);
+        ly = PLAZA_Y0 + 35 + rand() * (PLAZA_H - 70);
+      }
+      if (Math.hypot(lx - BAG_CX, ly - BAG_CY) < 370) {
+        lx = PLAZA_X0 + 60 + rand() * 720;
+        ly = PLAZA_Y0 + 280 + rand() * 620;
+      }
+      lx = Math.max(PLAZA_X0 + 14, Math.min(PLAZA_X1 - 14, lx));
+      ly = Math.max(PLAZA_Y0 + 14, Math.min(PLAZA_Y1 - 14, ly));
+      setupSingleLeaf(idx++, lx, ly);
+    }
+    hideFinds(piles);
+    if (falling) {
+      // The normal pile positions are landing points. Airborne leaves stay out of the grid.
+      for (let i = 0; i < TOTAL_LEAVES; i++) {
+        leafState[i] = 2;
+        fallDelay[i] = rand() * 1.38 + 0.46 * leafX[i] / W;
+        fallDuration[i] = 0.98 + rand() * 0.72;
+      }
+    }
+  }
+
+  function setupSingleLeaf(i, x, y) {
+    leafX[i] = x;
+    leafY[i] = y;
+    leafVX[i] = 0;
+    leafVY[i] = 0;
+    leafAngle[i] = rand() * Math.PI * 2;
+    leafOmega[i] = 0;
+
+    const majorPx = (0.18 + rand() * 0.16) * M2PX;
+    const minorPx = (0.12 + rand() * 0.12) * M2PX;
+    leafScaleX[i] = majorPx / 23.0;
+    leafScaleY[i] = minorPx / 14.5;
+
+    leafMass[i] = 0.75 + rand() * 0.60;
+    leafDrag[i] = 0.86 + rand() * 0.30;
+    leafFlutter[i] = rand() * Math.PI * 2;
+    leafCharge[i] = 1.0;
+    leafBurstTimer[i] = 0;
+    leafStackH[i] = 0;
+    leafLift[i] = 0;
+    leafVortexScale[i] = 1.0;
+
+    leafShape[i] = (rand() * 4) | 0;
+    leafColor[i] = (rand() * 5) | 0;
+    leafState[i] = 0;
+    leafLocked[i] = leafWasLocked[i] = leafDirectlyPinned[i] = 0;
+    ridge[i] = trainTime[i] = eddyTime[i] = 0;
+  }
+  initLeaves();
+
+  // 地面の小物は葉とは別に管理する。初期の被覆量は次の周の着地点でも測れる。
+  function hideFinds(piles) {
+    finds.length = 0;
+    const pairs = [
+      ['flower', 'acorn'], ['acorn', 'cone'], ['ladybird', 'acorn'],
+      ['rainbow', 'ladybird'], ['cone', 'acorn'], ['ladybird', 'cone']
+    ];
+    for (let p = 0; p < piles.length; p++) {
+      const pile = piles[p];
+      const a = [0.48, -0.84, 0.34, -0.36, 0.93, -0.68][p];
+      for (let k = 0; k < 2; k++) {
+        const kind = pairs[p][k];
+        const chalk = kind === 'flower' || kind === 'rainbow';
+        const d = k ? 24 : -20;
+        const x = pile.x + d * Math.cos(a);
+        const y = pile.y + d * Math.sin(a);
+        const r = chalk ? 32 : 24;
+        let cover = 0;
+        for (let i = 0; i < TOTAL_LEAVES; i++) {
+          const dx = leafX[i] - x, dy = leafY[i] - y;
+          if (dx * dx + dy * dy < r * r) cover++;
+        }
+        finds.push({
+          kind, x, y, r, home: pile, vx: 0, vy: 0, angle: chalk ? a * 0.26 : a + k * 0.86,
+          cover, reveal: 0, visible: 0, canNudge: false, cooldown: 0
+        });
+      }
+    }
+  }
+
+  function stepFinds(dt, windEffective, bag) {
+    if (arrivalTime < FALL_END || endingActive) return;
+    for (const item of finds) {
+      if (item.reveal < 1) {
+        let cover = 0;
+        const col = Math.floor(item.x / CELL_SIZE), row = Math.floor(item.y / CELL_SIZE);
+        for (let gy = row - 1; gy <= row + 1; gy++) {
+          for (let gx = col - 1; gx <= col + 1; gx++) {
+            for (let j = gridHead[gy * GRID_COLS + gx]; j !== -1; j = gridNext[j]) {
+              const dx = leafX[j] - item.x, dy = leafY[j] - item.y;
+              if (dx * dx + dy * dy < item.r * item.r) cover++;
+            }
+          }
+        }
+        const exposed = 1 - cover / Math.max(1, item.cover);
+        item.reveal = Math.max(item.reveal, smoothStep01((exposed - 0.30) / 0.62));
+      }
+      item.visible += (item.reveal - item.visible) * Math.min(1, dt * 5.8);
+      if (item.kind !== 'acorn' || item.visible < 0.7) continue;
+      item.reveal = 1;
+      item.cooldown = Math.max(0, item.cooldown - dt);
+      if (windEffective) {
+        const dx = item.x - pointerX, dy = item.y - pointerY;
+        const d = Math.hypot(dx, dy);
+        if (d <= R_PIN) {
+          item.vx = item.vy = 0;
+        } else if (d < R_WIND) {
+          const push = 810 * getRadialWindProfile(d) * dt / d;
+          item.vx += dx * push;
+          item.vy += dy * push;
+        }
+      }
+      const friction = Math.exp(-2.8 * dt);
+      item.vx *= friction;
+      item.vy *= friction;
+      const speed = Math.hypot(item.vx, item.vy);
+      if (speed < 2) { item.vx = item.vy = 0; continue; }
+      const oldX = item.x, oldY = item.y;
+      item.x = Math.max(PLAZA_X0 + 13, Math.min(PLAZA_X1 - 13, item.x + item.vx * dt));
+      item.y = Math.max(PLAZA_Y0 + 13, Math.min(PLAZA_Y1 - 13, item.y + item.vy * dt));
+      if (item.x === oldX) item.vx = 0;
+      if (item.y === oldY) item.vy = 0;
+      // Roll along the cloth instead of entering the leaf funnel.
+      const bx = item.x - BAG_CX, by = item.y - BAG_CY;
+      const bd = Math.hypot(bx, by) || 1;
+      const clearance = Math.max(bag.bellyV, bag.mouthU + bag.curMouthRX) + 19;
+      if (bd < clearance) {
+        const nx = bx / bd, ny = by / bd;
+        const inward = Math.min(0, item.vx * nx + item.vy * ny);
+        item.x = BAG_CX + nx * clearance;
+        item.y = BAG_CY + ny * clearance;
+        item.vx -= nx * inward;
+        item.vy -= ny * inward;
+        item.x = Math.max(PLAZA_X0 + 13, Math.min(PLAZA_X1 - 13, item.x));
+        item.y = Math.max(PLAZA_Y0 + 13, Math.min(PLAZA_Y1 - 13, item.y));
+      }
+      const rollX = item.x - oldX, rollY = item.y - oldY;
+      item.angle += Math.hypot(rollX, rollY) * (rollX + rollY * 0.45 < 0 ? -1 : 1) / 10;
+      if (Math.hypot(item.x - item.home.x, item.y - item.home.y) > item.home.r + 16) {
+        item.canNudge = true;
+      }
+      if (!item.canNudge || item.cooldown > 0 || speed < 52) continue;
+      const col = Math.floor(item.x / CELL_SIZE), row = Math.floor(item.y / CELL_SIZE);
+      let hits = 0;
+      for (let gy = row - 1; gy <= row + 1; gy++) {
+        for (let gx = col - 1; gx <= col + 1; gx++) {
+          for (let j = gridHead[gy * GRID_COLS + gx]; j !== -1; j = gridNext[j]) {
+            if (!leafIsCluster[j] || leafLocked[j] || leafDirectlyPinned[j]) continue;
+            const dx = leafX[j] - item.x, dy = leafY[j] - item.y;
+            const d = Math.hypot(dx, dy);
+            if (d > 27 || dx * item.vx + dy * item.vy < -4 * speed) continue;
+            const kick = Math.min(120, speed * 0.62) * (1 - d / 42) / Math.max(1, d);
+            leafVX[j] += dx * kick + item.vx * 0.15;
+            leafVY[j] += dy * kick + item.vy * 0.15;
+            leafOmega[j] += Math.sin(j * 3.4) * 3.2;
+            leafLift[j] = Math.max(leafLift[j], 0.34);
+            hits++;
+          }
+        }
+      }
+      if (hits) {
+        item.vx *= 0.36;
+        item.vy *= 0.36;
+        item.cooldown = 0.52;
+      }
+    }
+  }
+
+  // Environmental Dust / Fine Leaf-Powder Motes (360 particles)
+  const dustX = new Float32Array(MAX_DUST);
+  const dustY = new Float32Array(MAX_DUST);
+  const dustVX = new Float32Array(MAX_DUST);
+  const dustVY = new Float32Array(MAX_DUST);
+  const dustSize = new Float32Array(MAX_DUST);
+  const dustAir = new Float32Array(MAX_DUST);
+  const dustPhase = new Float32Array(MAX_DUST);
+  const dustTone = new Uint8Array(MAX_DUST);
+  const puffTime = new Float32Array(MAX_DUST);
+
+  function initDustParticles() {
+    for (let i = 0; i < MAX_DUST; i++) {
+      dustX[i] = PLAZA_X0 + 10 + rand() * (PLAZA_W - 20);
+      dustY[i] = PLAZA_Y0 + 10 + rand() * (PLAZA_H - 20);
+      if (Math.hypot(dustX[i] - BAG_CX, dustY[i] - BAG_CY) < 175) {
+        dustX[i] -= 250;
+        dustY[i] += 250;
+      }
+      dustVX[i] = 0;
+      dustVY[i] = 0;
+      dustSize[i] = 1.5 + rand() * 2.0;
+      dustAir[i] = 0;
+      dustPhase[i] = rand() * Math.PI * 2;
+      dustTone[i] = (rand() * 3) | 0;
+    }
+  }
+  initDustParticles();
+
+  let nextDustSpawnIdx = 0;
+  function emitDustMote(x, y, vx, vy) {
+    const i = nextDustSpawnIdx;
+    nextDustSpawnIdx = (nextDustSpawnIdx + 1) % MAX_DUST;
+    dustX[i] = Math.max(PLAZA_X0 + 3, Math.min(PLAZA_X1 - 3, x));
+    dustY[i] = Math.max(PLAZA_Y0 + 3, Math.min(PLAZA_Y1 - 3, y));
+    dustVX[i] = vx;
+    dustVY[i] = vy;
+    dustAir[i] = 0.65 + rand() * 0.35;
+    puffTime[i] = 0;
+    return i;
+  }
+
+  // Visible Wide-Reaching Vortex Orbit Tracers (30 spiral air & leaf-fleck particles)
+  const VORTEX_MOTES = 30;
+  const vmTheta = new Float32Array(VORTEX_MOTES);
+  const vmProgress = new Float32Array(VORTEX_MOTES); // 1.0 (far outside mouth) -> 0.0 (deep throat)
+  const vmSpeed = new Float32Array(VORTEX_MOTES);
+  for (let i = 0; i < VORTEX_MOTES; i++) {
+    vmTheta[i] = (i / VORTEX_MOTES) * Math.PI * 2;
+    vmProgress[i] = i / VORTEX_MOTES;
+    vmSpeed[i] = 0.44 + (i % 6) * 0.08;
+  }
+
+  // Swallow Throat Gulp Pop Rings
+  const MAX_GULP_RINGS = 6;
+  const gulpRingAge = new Float32Array(MAX_GULP_RINGS);
+  const gulpRingV = new Float32Array(MAX_GULP_RINGS);
+  let gulpRingPtr = 0;
+  for (let i = 0; i < MAX_GULP_RINGS; i++) gulpRingAge[i] = 99;
+
+  function triggerGulpRing(latV) {
+    gulpRingAge[gulpRingPtr] = 0;
+    gulpRingV[gulpRingPtr] = Math.max(-36, Math.min(36, latV * 0.55));
+    gulpRingPtr = (gulpRingPtr + 1) % MAX_GULP_RINGS;
+  }
+
+  // ============================================================================
+  // 7. POINTER INPUT & HIGH-VISIBILITY WIND STREAMLINES
+  // ============================================================================
+  let activePointerId = null;
+  let pointerDown = false;
+  let pointerX = W * 0.5;
+  let pointerY = H * 0.5;
+  let prevPointerX = W * 0.5;
+  let prevPointerY = H * 0.5;
+  let pointerSpeed = 0;
+  let holdTime = 0;
+  let windFadeAlpha = 0;
+  let landingRingTime = 99;
+
+  const MAX_STREAMLINES = 52;
+  const slAngle = new Float32Array(MAX_STREAMLINES);
+  const slProgress = new Float32Array(MAX_STREAMLINES);
+  const slSpeed = new Float32Array(MAX_STREAMLINES);
+  const slOriginX = new Float32Array(MAX_STREAMLINES);
+  const slOriginY = new Float32Array(MAX_STREAMLINES);
+
+  for (let i = 0; i < MAX_STREAMLINES; i++) {
+    slAngle[i] = (i / MAX_STREAMLINES) * Math.PI * 2 + (i % 3) * 0.04;
+    slProgress[i] = (i * 0.19) % 1.0;
+    slSpeed[i] = 1.25 + (i % 5) * 0.14;
+    slOriginX[i] = pointerX;
+    slOriginY[i] = pointerY;
+  }
+
+  function clientToLogical(clientX, clientY) {
+    const rect = canvas.getBoundingClientRect();
+    const x = (clientX - rect.left) * (W / rect.width);
+    const y = (clientY - rect.top) * (H / rect.height);
+    return {
+      x: Math.max(0, Math.min(W, x)),
+      y: Math.max(0, Math.min(H, y))
+    };
+  }
+
+  canvas.addEventListener('pointerdown', (e) => {
+    if (e.cancelable) e.preventDefault();
+    initAudio();
+    if (endingActive || entranceOpen() < 1) return;
+    if (activePointerId !== null) return;
+
+    activePointerId = e.pointerId;
+    try { canvas.setPointerCapture(e.pointerId); } catch (_) {}
+
+    const pt = clientToLogical(e.clientX, e.clientY);
+    pointerX = prevPointerX = pt.x;
+    pointerY = prevPointerY = pt.y;
+    pointerSpeed = 0;
+    pointerDown = true;
+    holdTime = 0;
+    landingRingTime = 0;
+
+    for (let i = 0; i < MAX_STREAMLINES; i++) {
+      slOriginX[i] = pointerX;
+      slOriginY[i] = pointerY;
+    }
+    triggerWindLandingPuff();
+  }, { passive: false });
+
+  window.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== activePointerId) return;
+    if (e.cancelable) e.preventDefault();
+    if (endingActive) return;
+    const pt = clientToLogical(e.clientX, e.clientY);
+    pointerX = pt.x;
+    pointerY = pt.y;
+  }, { passive: false });
+
+  function handlePointerRelease(e) {
+    if (e.pointerId !== activePointerId) return;
+    activePointerId = null;
+    pointerDown = false;
+  }
+  window.addEventListener('pointerup', handlePointerRelease, { passive: false });
+  window.addEventListener('pointercancel', handlePointerRelease, { passive: false });
+
+  // ============================================================================
+  // 8. LARGE FOCAL BAG DEFORMATION (FLAT WRINKLED EMPTY -> ROUND BULGING FULL)
+  // ============================================================================
+  let bagPulse = 0;
+  let bagPulseVel = 0;
+  let mouthGulpPulse = 0;
+  let innerPileBounce = 0;
+  let vortexBoost = 0;
+  let vortexSpinPhase = 0;
+
+  let elapsedTime = 0;
+  let endingActive = false;
+  let endingTimer = 0;
+  let endingSoundStage = 0;
+  let cinchProgress = 0;
+  let bagEndingWobble = 0;
+  let breezeWaveProgress = -1;
+  const FALL_END = 3.56;
+  const EXIT_AT = 5.85;
+  const EXIT_DURATION = 0.95;
+  let arrivalTime = FALL_END; // The first round opens on the original, immediately playable plaza.
+  let weightTime = 2;
+  let eddyAge = 2;
+  let eddyStrength = 0;
+  let eddySlots = 0;
+  let eddyArmed = true;
+  let gulpIndex = 0;
+  const gulpTimes = new Float64Array(14).fill(-10);
+  let linkedCount = 0;
+  let lastLinked = -10;
+  let beatAge = 1;
+  let beatsLeft = 0;
+  let beatExpansion = 0;
+
+  function departure() {
+    return endingActive ? smoothStep01((endingTimer - EXIT_AT) / EXIT_DURATION) : 0;
+  }
+
+  function entranceOpen() {
+    return smoothStep01((arrivalTime - 0.58) / 0.34);
+  }
+
+  function beginNextRound() {
+    arrivalTime = 0;
+    elapsedTime = endingTimer = endingSoundStage = 0;
+    endingActive = false;
+    cinchProgress = bagEndingWobble = focusLight = 0;
+    breezeWaveProgress = -1;
+    bagPulse = bagPulseVel = mouthGulpPulse = innerPileBounce = vortexBoost = 0;
+    weightTime = eddyAge = 2;
+    eddyStrength = eddySlots = linkedCount = beatsLeft = beatExpansion = 0;
+    eddyArmed = true;
+    lastLinked = -10;
+    beatAge = 1;
+    gulpTimes.fill(-10);
+    gulpRingAge.fill(99);
+    puffTime.fill(0);
+    dustField.fill(0);
+    sweptField.fill(0);
+    dryField.fill(0);
+    syncSurfaceTexture();
+    gridCount.fill(0);
+    initLeaves(true);
+  }
+
+  function noteGulps(count, linked, bag) {
+    // Count actual receipts over wall-clock intervals, independent of display refresh rate.
+    for (let k = 0; k < count; k++) {
+      gulpTimes[gulpIndex] = elapsedTime;
+      gulpIndex = (gulpIndex + 1) % gulpTimes.length;
+    }
+    const sixth = (gulpIndex + gulpTimes.length - 6) % gulpTimes.length;
+    if (bag.bagRatio >= 0.30 && bag.bagRatio < 0.70 &&
+        weightTime > 0.84 && elapsedTime - gulpTimes[sixth] < 0.21) {
+      weightTime = 0;
+      // Borrow the existing motes for one exhalation, then draw them back into the mouth.
+      for (let k = 0; k < 19; k++) {
+        const i = emitDustMote(bag.mouthWorldX, bag.mouthWorldY, 0, 0);
+        puffTime[i] = 0.001;
+      }
+    }
+    if (eddyArmed && elapsedTime - gulpTimes[gulpIndex] < 0.24) {
+      eddyAge = 0;
+      eddyArmed = false;
+      eddySlots = 6;
+    }
+    if (linked) {
+      if (elapsedTime - lastLinked > 0.31) linkedCount = 0;
+      lastLinked = elapsedTime;
+      linkedCount += linked;
+      if (linkedCount >= 4 && !beatsLeft && beatAge > 0.42) {
+        beatsLeft = 3;
+        linkedCount = 0;
+      }
+    }
+  }
+
+  function stepBagReactions(dt) {
+    weightTime += dt;
+    eddyAge += dt;
+    if (eddyAge > 0.7 && elapsedTime - gulpTimes[(gulpIndex + 13) % 14] > 0.24) {
+      eddyArmed = true;
+    }
+    eddyStrength = endingActive ? 0 :
+      smoothStep01(eddyAge / 0.085) * (1 - smoothStep01((eddyAge - 0.085) / 0.39));
+    beatAge += dt;
+    if (endingActive) beatsLeft = 0;
+    if (beatsLeft > 0 && beatAge >= 0.225) {
+      beatsLeft--;
+      beatAge = 0;
+      triggerGulpRing((beatsLeft - 1) * 25);
+      mouthGulpPulse = Math.max(1.1, mouthGulpPulse);
+      innerPileBounce = Math.max(0.9, innerPileBounce);
+      triggerBagSwallowSound(absorbedCount / TARGET_ABSORBED, 3);
+    }
+    beatExpansion = beatAge < 0.225 ? Math.sin(Math.PI * beatAge / 0.225) ** 2 : 0;
+  }
+
+  function startEndingSequence() {
+    if (endingActive) return;
+    endingActive = true;
+    endingTimer = 0;
+    endingSoundStage = 0;
+    pointerDown = false;
+    activePointerId = null;
+    playEndingCinchSound();
+  }
+
+  // Stage-by-stage bag deformation from flat/limp/wrinkled (0%) to round/bulging/overflowing (100%)
+  function getBagDimensions() {
+    const bagRatio = Math.min(1.0, absorbedCount / TARGET_ABSORBED);
+    const grow = Math.pow(bagRatio, 0.72);
+    const slack = 1.0 - grow;
+    const open = 1 - smoothStep01(bagRatio / 0.33);
+    const taut = smoothStep01((bagRatio - 0.67) / 0.13);
+    const breath = taut * Math.sin(vortexSpinPhase * 0.5) * (1 - cinchProgress);
+    const sway = Math.sin(weightTime * 10.8) * Math.exp(-3.55 * weightTime) * (1 - cinchProgress);
+    const jump = endingTimer - 1.22;
+    const hop = jump > 0 && jump < 0.45 ? 4 * (jump / 0.45) * (1 - jump / 0.45) : 0;
+    const squash = jump > 0.45 && jump < 0.68 ? Math.sin((jump - 0.45) * Math.PI / 0.23) : 0;
+    const slide = departure() + 1 - smoothStep01(arrivalTime / 0.92);
+    const cx = BAG_CX + slide * 278 + 7 * sway;
+    const cy = BAG_CY - slide * 278 + 9 * sway - 3.6 * breath - 12 * hop + squash * 3;
+    const angle = Math.atan2(DIR_Y, DIR_X) + bagEndingWobble + 0.095 * sway;
+
+    // Mouth advances SW as the stuffed belly expands
+    const mouthU = 48 + grow * 22;               // 48px (empty) -> 70px (full)
+    const backU = -(94 + grow * 54) - bagPulse * 10.0 - 6 * beatExpansion - 2 * breath;
+    // Belly half-width: slack pinched 74px (148px wide) -> round taut 142px (284px+ wide!)
+    const bellyV = 74 + grow * 68 + bagPulse * 16.5 + 8 * beatExpansion +
+      2.6 * breath + 5 * squash - 3 * hop;
+    const bellyCenterU = -22 + grow * 16;
+
+    // Wide-open 3D elliptical mouth: slightly flatter slack oval when empty -> plump round oval when full
+    const curMouthRY = (HALF_MOUTH - slack * 4.0 + open * 5) * (1.0 - cinchProgress * 0.84) + mouthGulpPulse * 4.2;
+    const curMouthRX = (32 + grow * 16 + open * 6 - breath * 1.8) * (1.0 - cinchProgress * 0.90) + mouthGulpPulse * 3.6;
+    const mouthCenterU = mouthU - 5;
+
+    const mouthWorldX = cx + Math.cos(angle) * mouthCenterU;
+    const mouthWorldY = cy + Math.sin(angle) * mouthCenterU;
+
+    return {
+      cx, cy, angle, breath, taut, hop,
+      bagRatio,
+      grow,
+      slack,
+      mouthU,
+      backU,
+      bellyV,
+      bellyCenterU,
+      mouthCenterU,
+      curMouthRX,
+      curMouthRY,
+      mouthWorldX,
+      mouthWorldY
+    };
+  }
+
+  // ============================================================================
+  // 9. PHYSICS & ACCUMULATION SIMULATION
+  // ============================================================================
+  let lockedClusterCentroidX = W * 0.5;
+  let lockedClusterCentroidY = H * 0.5;
+  let surfaceSyncCounter = 0;
+
+  function getRadialWindProfile(dist) {
+    if (dist <= R_PIN || dist >= R_WIND) return 0;
+    if (dist < R_PEAK_START) {
+      const t = (dist - R_PIN) / (R_PEAK_START - R_PIN);
+      return t * t * (3 - 2 * t);
+    }
+    if (dist <= R_PEAK_END) {
+      return 1.0;
+    }
+    const t = (dist - R_PEAK_END) / (R_WIND - R_PEAK_END);
+    const inv = 1.0 - t;
+    return inv * inv * (1.0 + 0.55 * t);
+  }
+
+  function stepSimulation(dt) {
+    elapsedTime += dt;
+    if (arrivalTime < FALL_END) {
+      arrivalTime = Math.min(FALL_END, arrivalTime + dt);
+      for (let i = 0; i < TOTAL_LEAVES; i++) {
+        if (leafState[i] === 2 && arrivalTime >= fallDelay[i] + fallDuration[i]) {
+          leafState[i] = 0;
+          leafLift[i] = 0.11;
+        }
+      }
+    }
+    const focusTarget = smoothStep01((absorbedCount - FOCUS_START) / (FOCUS_FULL - FOCUS_START));
+    focusLight += (focusTarget - focusLight) * (1 - Math.exp(-dt * 1.9));
+
+    const pdx = pointerX - prevPointerX;
+    const pdy = pointerY - prevPointerY;
+    const instSpeed = Math.hypot(pdx, pdy) / Math.max(0.001, dt);
+    pointerSpeed += (instSpeed - pointerSpeed) * Math.min(1, dt * 16);
+    prevPointerX = pointerX;
+    prevPointerY = pointerY;
+
+    const windEffective = pointerDown && !endingActive;
+    if (windEffective) {
+      holdTime += dt;
+      landingRingTime += dt;
+      windFadeAlpha = Math.min(1.0, windFadeAlpha + dt * 15.0);
+    } else {
+      windFadeAlpha = Math.max(0.0, windFadeAlpha - dt * (endingActive ? 4.0 : 10.5));
+      if (!pointerDown && windFadeAlpha === 0) holdTime = 0;
+    }
+
+    if (endingActive) {
+      endingTimer += dt;
+      const ct = Math.max(0, Math.min(1, (endingTimer - 0.15) / 1.10));
+      cinchProgress = ct * ct * (3 - 2 * ct);
+
+      if (endingTimer > 1.15 && endingTimer < 2.75) {
+        const wt = endingTimer - 1.15;
+        bagEndingWobble = Math.sin(wt * 8.5) * Math.exp(-wt * 2.8) * 0.075;
+      } else {
+        bagEndingWobble = 0;
+      }
+
+      if (endingTimer >= 1.65) {
+        if (endingSoundStage === 0) {
+          endingSoundStage = 1;
+          playEndingChordAndBreeze();
+        }
+        breezeWaveProgress = Math.min(1.25, (endingTimer - 1.65) / 2.65);
+      }
+      if (endingTimer >= EXIT_AT + EXIT_DURATION) beginNextRound();
+    }
+
+    stepBagReactions(dt);
+    // Elastic "pukutto" bag belly pulsation spring
+    const omega = 18.2;
+    const zeta = 0.38;
+    bagPulseVel += (-omega * omega * bagPulse - 2.0 * zeta * omega * bagPulseVel) * dt;
+    bagPulse += bagPulseVel * dt;
+    if (bagPulse > 1.40) { bagPulse = 1.40; if (bagPulseVel > 0) bagPulseVel *= 0.3; }
+    if (bagPulse < -0.35) { bagPulse = -0.35; if (bagPulseVel < 0) bagPulseVel *= 0.3; }
+
+    mouthGulpPulse = Math.max(0, mouthGulpPulse - dt * 6.0);
+    innerPileBounce = Math.max(0, innerPileBounce - dt * 5.2);
+    vortexBoost = Math.max(0, vortexBoost - dt * 0.78);
+
+    const rotRate = 3.9 + vortexBoost * 5.5 + eddyStrength * 7.2;
+    vortexSpinPhase = (vortexSpinPhase + dt * rotRate) % (Math.PI * 200);
+
+    for (let m = 0; m < VORTEX_MOTES; m++) {
+      const speedMult = 1.0 + vortexBoost * 0.95 + eddyStrength * 1.3;
+      vmProgress[m] -= vmSpeed[m] * speedMult * dt;
+      vmTheta[m] += (3.0 + (1.0 - vmProgress[m]) * 6.8) * speedMult * dt;
+      if (vmProgress[m] <= 0.03) {
+        vmProgress[m] += 0.97;
+      }
+    }
+    for (let g = 0; g < MAX_GULP_RINGS; g++) {
+      if (gulpRingAge[g] < 1.0) gulpRingAge[g] += dt * 3.8;
+    }
+
+    const bag = getBagDimensions();
+    const normalRadius = R_VORTEX_BASE + vortexBoost * 24.0;
+    const currentVortexRadius = normalRadius + eddyStrength * 64;
+    const allowRidges = !endingActive && TOTAL_LEAVES - absorbedCount > 20;
+
+    // ------------------------------------------------------------------------
+    // STEP A: Spatial Grid Partitioning (Cell width 0.45m = 32.4px)
+    // ------------------------------------------------------------------------
+    gridHead.fill(-1);
+    gridCount.fill(0);
+    for (let i = 0; i < TOTAL_LEAVES; i++) {
+      if (leafState[i] !== 0) continue;
+      let cx = (leafX[i] / CELL_SIZE) | 0;
+      let cy = (leafY[i] / CELL_SIZE) | 0;
+      if (cx < 0) cx = 0; else if (cx >= GRID_COLS) cx = GRID_COLS - 1;
+      if (cy < 0) cy = 0; else if (cy >= GRID_ROWS) cy = GRID_ROWS - 1;
+      const cell = cy * GRID_COLS + cx;
+      gridNext[i] = gridHead[cell];
+      gridHead[cell] = i;
+      gridCount[cell]++;
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP B: Local Density, Curb-Compensated Dome Height & Pile Clustering
+    // ------------------------------------------------------------------------
+    for (let i = 0; i < TOTAL_LEAVES; i++) {
+      leafWasLocked[i] = leafLocked[i];
+      leafLocked[i] = 0;
+      leafDirectlyPinned[i] = 0;
+      if (leafState[i] !== 0) continue;
+
+      const xi = leafX[i];
+      const yi = leafY[i];
+      let cx = (xi / CELL_SIZE) | 0;
+      let cy = (yi / CELL_SIZE) | 0;
+      const c0 = cx > 0 ? cx - 1 : 0;
+      const c1 = cx + 1 < GRID_COLS ? cx + 1 : GRID_COLS - 1;
+      const r0 = cy > 0 ? cy - 1 : 0;
+      const r1 = cy + 1 < GRID_ROWS ? cy + 1 : GRID_ROWS - 1;
+
+      let count = 1;
+      let sumDX = 0;
+      let sumDY = 0;
+      for (let ry = r0; ry <= r1; ry++) {
+        const rowOff = ry * GRID_COLS;
+        for (let rx = c0; rx <= c1; rx++) {
+          let j = gridHead[rowOff + rx];
+          while (j !== -1) {
+            if (j !== i) {
+              const dx = leafX[j] - xi;
+              const dy = leafY[j] - yi;
+              if (dx * dx + dy * dy <= R_CLUSTER_SQ) {
+                count++;
+                sumDX += dx;
+                sumDY += dy;
+              }
+            }
+            j = gridNext[j];
+          }
+        }
+      }
+      leafRawNeighbors[i] = count;
+
+      // Curb & Corner Area Compensation (Fix 3: Edge/corner mini-piles mound up plump & dome-shaped!)
+      let wallComp = 1.0;
+      const dLeft = xi - PLAZA_X0;
+      const dRight = PLAZA_X1 - xi;
+      const dTop = yi - PLAZA_Y0;
+      const dBottom = PLAZA_Y1 - yi;
+      const minWallX = Math.min(dLeft, dRight);
+      const minWallY = Math.min(dTop, dBottom);
+      if (minWallX < R_CLUSTER) {
+        wallComp *= 1.0 + (1.0 - minWallX / R_CLUSTER) * 0.72;
+      }
+      if (minWallY < R_CLUSTER) {
+        wallComp *= 1.0 + (1.0 - minWallY / R_CLUSTER) * 0.72;
+      }
+
+      const effCount = Math.round(count * wallComp);
+      leafNeighbors[i] = effCount;
+      leafIsCluster[i] = effCount >= CLUSTER_MIN_COUNT ? 1 : 0;
+
+      // Compute 3D Dome Profile: leaves near local pile center sit higher on the dome crest than skirt leaves!
+      let centrality = 1.0;
+      if (count > 3) {
+        const meanOff = Math.hypot(sumDX / (count - 1), sumDY / (count - 1));
+        centrality = Math.max(0.35, 1.0 - (meanOff / R_CLUSTER) * 0.85);
+      }
+      const densityFactor = Math.min(1.0, Math.max(0, (effCount - 2) / 18.0));
+      const layerMod = ((i * 53) & 31) / 31.0;
+      const domeTarget = Math.pow(densityFactor, 0.78) * centrality * (0.32 + 0.68 * layerMod);
+      leafStackH[i] += (domeTarget - leafStackH[i]) * Math.min(1, dt * 8.5);
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP C: Direct Pinning (0.48m) & Chain-Lock BFS Propagation (up to 1.40m)
+    // ------------------------------------------------------------------------
+    let qHead = 0;
+    let qTail = 0;
+
+    if (windEffective) {
+      const pinSq = R_PIN * R_PIN;
+      for (let i = 0; i < TOTAL_LEAVES; i++) {
+        if (leafState[i] !== 0) continue;
+        const dx = leafX[i] - pointerX;
+        const dy = leafY[i] - pointerY;
+        if (dx * dx + dy * dy <= pinSq) {
+          leafDirectlyPinned[i] = 1;
+          if (leafIsCluster[i]) {
+            leafLocked[i] = 1;
+            bfsQueue[qTail++] = i;
+          }
+        }
+      }
+
+      while (qHead < qTail) {
+        const curr = bfsQueue[qHead++];
+        const xi = leafX[curr];
+        const yi = leafY[curr];
+        let cx = (xi / CELL_SIZE) | 0;
+        let cy = (yi / CELL_SIZE) | 0;
+        const c0 = cx > 0 ? cx - 1 : 0;
+        const c1 = cx + 1 < GRID_COLS ? cx + 1 : GRID_COLS - 1;
+        const r0 = cy > 0 ? cy - 1 : 0;
+        const r1 = cy + 1 < GRID_ROWS ? cy + 1 : GRID_ROWS - 1;
+
+        for (let ry = r0; ry <= r1; ry++) {
+          const rowOff = ry * GRID_COLS;
+          for (let rx = c0; rx <= c1; rx++) {
+            let j = gridHead[rowOff + rx];
+            while (j !== -1) {
+              if (!leafLocked[j]) {
+                const dx = leafX[j] - xi;
+                const dy = leafY[j] - yi;
+                if (dx * dx + dy * dy <= R_CLUSTER_SQ) {
+                  const pdx = leafX[j] - pointerX;
+                  const pdy = leafY[j] - pointerY;
+                  if (pdx * pdx + pdy * pdy <= R_CHAIN_MAX_SQ) {
+                    if (leafIsCluster[j] || (leafNeighbors[j] >= 3 && leafIsCluster[curr])) {
+                      leafLocked[j] = 1;
+                      if (leafIsCluster[j]) {
+                        bfsQueue[qTail++] = j;
+                      }
+                    }
+                  }
+                }
+              }
+              j = gridNext[j];
+            }
+          }
+        }
+      }
+
+      if (qTail > 0) {
+        let sumX = 0, sumY = 0;
+        for (let k = 0; k < qTail; k++) {
+          const li = bfsQueue[k];
+          sumX += leafX[li];
+          sumY += leafY[li];
+        }
+        lockedClusterCentroidX = sumX / qTail;
+        lockedClusterCentroidY = sumY / qTail;
+      }
+    }
+
+    stepFinds(dt, windEffective, bag);
+
+    // ------------------------------------------------------------------------
+    // STEP D: Leaf Forces, Airborne Lift, Slipstream Herd Run & Suction Vortex
+    // ------------------------------------------------------------------------
+    const pinDamp = Math.pow(0.025, dt * 60);
+    let totalMovingEnergy = 0;
+    let movingClusterLeaves = 0;
+    let activeSwirlCount = 0;
+    let newlyAbsorbedThisFrame = 0;
+    let linkedAbsorbed = 0;
+
+    let cohortDirX = 0, cohortDirY = 0;
+    if (windEffective) {
+      const cdx = lockedClusterCentroidX - pointerX;
+      const cdy = lockedClusterCentroidY - pointerY;
+      const cLen = Math.hypot(cdx, cdy);
+      if (cLen > 1) {
+        cohortDirX = cdx / cLen;
+        cohortDirY = cdy / cLen;
+      }
+    }
+
+    const mWorldX = bag.mouthWorldX;
+    const mWorldY = bag.mouthWorldY;
+    const bodyMidU = (bag.backU + bag.mouthU) * 0.5;
+    const bodyHalfLenU = (bag.mouthU - bag.backU) * 0.5 + 6.0;
+    const bodyHalfWidV = bag.bellyV + 6.0;
+
+    for (let i = 0; i < TOTAL_LEAVES; i++) {
+      if (leafState[i] !== 0) continue;
+
+      let x = leafX[i];
+      let y = leafY[i];
+      let vx = leafVX[i];
+      let vy = leafVY[i];
+      let targetLift = 0.0;
+      ridge[i] = Math.max(0, ridge[i] - dt * 1.55);
+      trainTime[i] = Math.max(0, trainTime[i] - dt);
+      eddyTime[i] = Math.max(0, eddyTime[i] - dt);
+
+      // 1) Unlock Avalanche Trigger
+      if (leafWasLocked[i] && !leafLocked[i] && !leafDirectlyPinned[i] && windEffective) {
+        const dx = x - pointerX;
+        const dy = y - pointerY;
+        const dist = Math.hypot(dx, dy);
+        if (dist > 1 && dist < R_WIND * 1.08) {
+          const rdx = dx / dist;
+          const rdy = dy / dist;
+          let bdx = cohortDirX !== 0 ? (cohortDirX * 0.68 + rdx * 0.32) : rdx;
+          let bdy = cohortDirY !== 0 ? (cohortDirY * 0.68 + rdy * 0.32) : rdy;
+          const bLen = Math.hypot(bdx, bdy) || 1;
+          bdx /= bLen;
+          bdy /= bLen;
+
+          const charge = leafCharge[i];
+          const burstSpeed = (188 + (charge - 1.0) * 265) / leafMass[i];
+          vx += bdx * burstSpeed;
+          vy += bdy * burstSpeed;
+          leafBurstDirX[i] = bdx;
+          leafBurstDirY[i] = bdy;
+          leafBurstTimer[i] = 0.54;
+          if (allowRidges && leafIsCluster[i]) ridge[i] = 1;
+          leafLift[i] = Math.max(leafLift[i], 0.62);
+        }
+      }
+
+      // 2) Pinning & Chain-Lock Handling
+      if (leafDirectlyPinned[i] || leafLocked[i]) {
+        ridge[i] = trainTime[i] = eddyTime[i] = 0;
+        vx *= pinDamp;
+        vy *= pinDamp;
+        leafOmega[i] *= pinDamp;
+        // Pressed down tightly onto stone
+        leafLift[i] *= Math.exp(-16.0 * dt);
+        if (leafLocked[i]) {
+          const chargeRate = holdTime < 0.45 ? 0.95 : 0.48;
+          leafCharge[i] = Math.min(MAX_CHARGE, leafCharge[i] + chargeRate * dt);
+        }
+      } else {
+        if (leafBurstTimer[i] > 0) {
+          leafBurstTimer[i] = Math.max(0, leafBurstTimer[i] - dt);
+        } else if (leafCharge[i] > 1.0) {
+          leafCharge[i] = Math.max(1.0, leafCharge[i] - dt * 1.4);
+        }
+
+        // 3) Radial Wind Force & Airborne Leaf Lift (Fix 1)
+        let underActiveWind = false;
+        let activeWindProfile = 0.0;
+        if (windEffective) {
+          const dx = x - pointerX;
+          const dy = y - pointerY;
+          const dist = Math.hypot(dx, dy);
+          if (dist > R_PIN && dist < R_WIND) {
+            underActiveWind = true;
+            const profile = getRadialWindProfile(dist);
+            activeWindProfile = profile;
+            const rdx = dx / dist;
+            const rdy = dy / dist;
+
+            const holdBoost = 1.0 + Math.min(0.16, Math.max(0, holdTime - 1.5) * 0.08);
+            const chargeMult = leafBurstTimer[i] > 0 ? (0.45 + 0.55 * leafCharge[i]) : 1.0;
+            const baseAccel = (1580 * profile * holdBoost * chargeMult) / (leafMass[i] * leafDrag[i]);
+
+            let pushX = rdx;
+            let pushY = rdy;
+            if (leafBurstTimer[i] > 0) {
+              const bt = leafBurstTimer[i] / 0.54;
+              pushX = rdx * (1 - 0.55 * bt) + leafBurstDirX[i] * (0.55 * bt);
+              pushY = rdy * (1 - 0.55 * bt) + leafBurstDirY[i] * (0.55 * bt);
+            }
+
+            vx += pushX * baseAccel * dt;
+            vy += pushY * baseAccel * dt;
+
+            if (leafRawNeighbors[i] <= 3 && profile > 0.42) {
+              const windAng = Math.atan2(rdy, rdx);
+              const diff = leafAngle[i] - windAng;
+              const lift = Math.sin(diff * 2.0 + leafFlutter[i]) * profile * 290 / leafMass[i];
+              vx += -rdy * lift * dt;
+              vy += rdx * lift * dt;
+              leafOmega[i] += Math.sin(diff) * profile * 9.5 * dt;
+            } else {
+              const windAng = Math.atan2(rdy, rdx);
+              leafOmega[i] += Math.sin(windAng - leafAngle[i]) * profile * 4.0 * dt;
+            }
+          }
+        }
+
+        // 4) Ending Gentle Breeze
+        if (endingActive && breezeWaveProgress >= 0 && breezeWaveProgress <= 1.05) {
+          const diagPos = (x / W * 0.62 + y / H * 0.38);
+          const waveDist = Math.abs(diagPos - breezeWaveProgress);
+          if (waveDist < 0.16) {
+            const wStrength = (1.0 - waveDist / 0.16);
+            vx += 135 * wStrength * dt;
+            vy += 75 * wStrength * dt;
+            leafOmega[i] += Math.sin(i + endingTimer * 4) * 4.5 * wStrength * dt;
+            targetLift = Math.max(targetLift, wStrength * 0.55);
+          }
+        }
+
+        // 5) Slipstream Herd Cohesion & Wake Entrainment
+        let cx = (x / CELL_SIZE) | 0;
+        let cy = (y / CELL_SIZE) | 0;
+        const c0 = cx > 0 ? cx - 1 : 0;
+        const c1 = cx + 1 < GRID_COLS ? cx + 1 : GRID_COLS - 1;
+        const r0 = cy > 0 ? cy - 1 : 0;
+        const r1 = cy + 1 < GRID_ROWS ? cy + 1 : GRID_ROWS - 1;
+
+        let streamCount = 0;
+        let sumVX = 0, sumVY = 0;
+        let sumCX = 0, sumCY = 0;
+        let sepX = 0, sepY = 0;
+        let ridgeCount = 0, leader = -1, nearestLeaderSq = Infinity;
+        const mdx = x - mWorldX, mdy = y - mWorldY;
+        const mDist = Math.hypot(mdx, mdy);
+        const fwd = mdx * DIR_X + mdy * DIR_Y;
+        const lat = mdx * TAN_X + mdy * TAN_Y;
+        const funnelHalfW = HALF_MOUTH + Math.max(0, fwd) * (0.50 + vortexBoost * 0.14);
+        const canRelay = allowRidges && mDist < normalRadius + 205 && fwd > 0 &&
+          Math.abs(lat) < funnelHalfW + 18;
+        const rSlipSq = (0.62 * M2PX) * (0.62 * M2PX);
+
+        for (let ry = r0; ry <= r1; ry++) {
+          const rowOff = ry * GRID_COLS;
+          for (let rx = c0; rx <= c1; rx++) {
+            let j = gridHead[rowOff + rx];
+            while (j !== -1) {
+              if (j !== i && !leafLocked[j] && !leafDirectlyPinned[j]) {
+                const dx = leafX[j] - x;
+                const dy = leafY[j] - y;
+                const dSq = dx * dx + dy * dy;
+                if (dSq <= rSlipSq && dSq > 0.01) {
+                  const jvx = leafVX[j];
+                  const jvy = leafVY[j];
+                  const jSpdSq = jvx * jvx + jvy * jvy;
+                  if (jSpdSq > 1600) {
+                    if (ridge[j] > 0.20) ridgeCount++;
+                    streamCount++;
+                    sumVX += jvx;
+                    sumVY += jvy;
+                    sumCX += leafX[j];
+                    sumCY += leafY[j];
+                  }
+                  // Pull travels upstream one contact at a time. A new link must first
+                  // move for a short beat before it can entrain the next one.
+                  if (canRelay && trainTime[j] > 0 && trainTime[j] < 1.01 &&
+                      dSq < nearestLeaderSq && mdx * dx + mdy * dy < -mDist * 5) {
+                    nearestLeaderSq = dSq;
+                    leader = j;
+                  }
+                  if (dSq < 110) {
+                    const invD = 1.0 / Math.sqrt(dSq);
+                    sepX -= dx * invD;
+                    sepY -= dy * invD;
+                  }
+                }
+              }
+              j = gridNext[j];
+            }
+          }
+        }
+
+        const mySpeed = Math.hypot(vx, vy);
+        let inSlipstream = 0;
+        if (allowRidges && leafIsCluster[i] && activeWindProfile > 0.20 && mySpeed > 84) {
+          ridge[i] = 1;
+        }
+
+        if (streamCount >= 2) {
+          const meanVX = sumVX / streamCount;
+          const meanVY = sumVY / streamCount;
+          const meanSpd = Math.hypot(meanVX, meanVY);
+
+          if (meanSpd > 48) {
+            inSlipstream = Math.min(1.0, streamCount / 9.0);
+            if (allowRidges && ridgeCount >= 2 && meanSpd > 70 && mDist > normalRadius * 0.76) {
+              // Fold new leaves into a narrow band. The leading shoulder rises as
+              // the collision packs more mass into it, with slower leaves catching up.
+              const ux = meanVX / meanSpd, uy = meanVY / meanSpd;
+              const dx = sumCX / streamCount - x, dy = sumCY / streamCount - y;
+              const side = -uy * dx + ux * dy;
+              const along = ux * dx + uy * dy;
+              const mass = Math.min(1, ridgeCount / 8);
+              const capture = Math.min(1, dt * (mySpeed < 50 ? 15 : 6) * (0.6 + mass));
+              ridge[i] = Math.min(1, ridge[i] + dt * (5 + mass * 4));
+              vx += (meanVX - vx) * capture + (ux * along * 4 - uy * side * 14) * mass * dt;
+              vy += (meanVY - vy) * capture + (uy * along * 4 + ux * side * 14) * mass * dt;
+              const crest = Math.max(0, Math.min(1, (13 - along) / 26));
+              targetLift = Math.max(targetLift, ridge[i] * (0.24 + 0.58 * crest) * mass);
+            }
+            if (mySpeed > 32) {
+              const alignRate = Math.min(1.0, dt * (5.2 + inSlipstream * 4.5));
+              vx += (meanVX - vx) * alignRate;
+              vy += (meanVY - vy) * alignRate;
+
+              const midX = sumCX / streamCount;
+              const midY = sumCY / streamCount;
+              const sDirX = meanVX / meanSpd;
+              const sDirY = meanVY / meanSpd;
+              const toMidX = midX - x;
+              const toMidY = midY - y;
+              const latDot = toMidX * (-sDirY) + toMidY * sDirX;
+              vx += (-sDirY) * latDot * 2.6 * inSlipstream * dt;
+              vy += sDirX * latDot * 2.6 * inSlipstream * dt;
+            } else if (streamCount >= 4 && meanSpd > 95) {
+              const wakePull = Math.min(1.0, (streamCount - 3) / 8.0) * 5.8 * dt;
+              vx += meanVX * wakePull;
+              vy += meanVY * wakePull;
+            }
+          }
+        }
+
+        if (mySpeed > 25 && (sepX !== 0 || sepY !== 0)) {
+          vx += sepX * 36 * dt;
+          vy += sepY * 36 * dt;
+        }
+
+        if (canRelay && trainTime[i] <= 0 && ridge[i] > 0.14) {
+          const entering = mDist < normalRadius && Math.abs(lat) < funnelHalfW &&
+            vx * mdx + vy * mdy < -mDist * 32;
+          if (entering || leader >= 0) trainTime[i] = 1.08;
+        }
+        if (allowRidges && trainTime[i] > 0 && mDist >= normalRadius && canRelay) {
+          // Bend the train along its moving predecessor instead of pulling in a whole sector.
+          const tx = (leader >= 0 ? leafX[leader] - x : 0) - mdx * 0.19;
+          const ty = (leader >= 0 ? leafY[leader] - y : 0) - mdy * 0.19;
+          const rate = Math.min(1, dt * 8.5 * smoothStep01(trainTime[i] / 0.25));
+          const speed = 425 / (Math.hypot(tx, ty) || 1);
+          vx += (tx * speed - vx) * rate;
+          vy += (ty * speed - vy) * rate;
+          targetLift = Math.max(targetLift, 0.6);
+        }
+
+        // 6) Mouth Continuous Suction Vortex (Reaching Far Outside the Opening!)
+        let inVortex = false;
+        if (!endingActive && absorbedCount < TARGET_ABSORBED && entranceOpen() === 1) {
+          if (mDist < currentVortexRadius || eddyTime[i] > 0) {
+            const normal = mDist < normalRadius && fwd > -42 && Math.abs(lat) < funnelHalfW;
+            if (!normal && eddySlots > 0 && eddyTime[i] <= 0 && eddyStrength > 0.12 &&
+                fwd > 24 && Math.abs(lat) < funnelHalfW + eddyStrength * 32 && mySpeed < 115) {
+              eddyTime[i] = 0.68;
+              eddySlots--;
+            }
+            if (normal || eddyTime[i] > 0) {
+              inVortex = true;
+              activeSwirlCount++;
+
+              const sinkX = mWorldX - DIR_X * 8;
+              const sinkY = mWorldY - DIR_Y * 8;
+              const sdx = sinkX - x;
+              const sdy = sinkY - y;
+              const sDist = Math.hypot(sdx, sdy) || 1;
+              const inX = sdx / sDist;
+              const inY = sdy / sDist;
+
+              const swX = -inY;
+              const swY = inX;
+
+              const prox = 1.0 - Math.min(1.0, mDist / currentVortexRadius);
+              const pullMag = (480 + prox * 1620) * (1.0 + vortexBoost * 0.38 +
+                eddyStrength * 0.65 + (trainTime[i] > 0 ? 0.38 : 0)) + (eddyTime[i] > 0 ? 990 : 0);
+              const edgeGuard = Math.min(1.0, Math.abs(lat) / Math.max(1, funnelHalfW));
+              const swirlMag = (340 + prox * 920) * (1.0 - edgeGuard * 0.45) *
+                (1.0 + vortexBoost * 0.30 + eddyStrength * 0.65);
+
+              vx += (inX * pullMag + swX * swirlMag) * dt;
+              vy += (inY * pullMag + swY * swirlMag) * dt;
+              vx *= Math.exp(-2.35 * dt);
+              vy *= Math.exp(-2.35 * dt);
+              leafOmega[i] += (7.8 + prox * 15.5) * dt;
+              targetLift = Math.max(targetLift, 0.35 + prox * 0.55);
+
+              if (mDist < 96) {
+                const targetScale = 0.50 + 0.50 * Math.max(0, (mDist - R_ABSORB * 0.72) / (96 - R_ABSORB * 0.72));
+                leafVortexScale[i] += (targetScale - leafVortexScale[i]) * Math.min(1, dt * 14);
+              }
+
+              if (prox > 0.48 && rand() < 0.03) {
+                emitDustMote(x, y, swX * 44 - DIR_X * 14, swY * 44 - DIR_Y * 14);
+              }
+
+              if (mDist <= R_ABSORB) {
+                leafState[i] = 1;
+                absorbedCount++;
+                newlyAbsorbedThisFrame++;
+                if (trainTime[i] > 0) linkedAbsorbed++;
+
+                recordInnerBagLeaf(leafShape[i], leafColor[i], lat / HALF_MOUTH, leafAngle[i]);
+
+                const pulseKick = 14.2 / (1.0 + newlyAbsorbedThisFrame * 0.40 + Math.max(0, bagPulse) * 1.35);
+                bagPulseVel = Math.min(35.0, bagPulseVel + pulseKick);
+                mouthGulpPulse = Math.min(1.35, mouthGulpPulse + 0.58);
+                innerPileBounce = Math.min(1.25, innerPileBounce + 0.68);
+                vortexBoost = Math.min(1.0, vortexBoost + 0.068);
+                if (newlyAbsorbedThisFrame <= 2) {
+                  triggerGulpRing(lat);
+                }
+                continue;
+              }
+            }
+          }
+        }
+
+        if (!inVortex && leafVortexScale[i] < 1.0) {
+          leafVortexScale[i] = Math.min(1.0, leafVortexScale[i] + dt * 5.0);
+        }
+
+        // Update Airborne Lift (`leafLift[i]`) for unmistakable float & shadow separation (Fix 1)
+        const postSpd = Math.hypot(vx, vy);
+        if (underActiveWind || postSpd > 38) {
+          const flutterWave = 0.86 + 0.14 * Math.sin(elapsedTime * 15.0 + leafFlutter[i]);
+          const windLift = activeWindProfile * 0.82;
+          const speedLift = Math.min(0.88, Math.max(0, (postSpd - 30) / 230));
+          targetLift = Math.max(targetLift, Math.min(1.0, (windLift * 0.65 + speedLift * 0.72) * flutterWave));
+        }
+        const liftRate = targetLift > leafLift[i] ? 11.5 : 4.6;
+        leafLift[i] += (targetLift - leafLift[i]) * Math.min(1.0, dt * liftRate);
+
+        // 7) Damping
+        let dragRate = underActiveWind ? 3.9 : 5.6;
+        if (inSlipstream > 0) {
+          dragRate *= (1.0 - inSlipstream * 0.46);
+          if (allowRidges && !inVortex) dragRate *= 1 - ridge[i] * 0.42;
+        } else if (leafIsCluster[i] && !underActiveWind && !inVortex && postSpd < 55) {
+          dragRate += 4.5;
+        }
+
+        const damp = Math.exp(-dragRate * leafDrag[i] * dt);
+        vx *= damp;
+        vy *= damp;
+        leafOmega[i] *= Math.exp(-5.5 * dt);
+
+        if (!underActiveWind && !inVortex && (vx * vx + vy * vy) < 5.0) {
+          vx = 0;
+          vy = 0;
+          leafOmega[i] = 0;
+        }
+      }
+
+      // 8) Integrate Position & Angle
+      x += vx * dt;
+      y += vy * dt;
+      leafAngle[i] += leafOmega[i] * dt;
+
+      // 9) Dynamic Bag Flank Deflection & Rear NE Pocket Guard (zero trapped leaves behind larger bag!)
+      const relX = x - BAG_CX;
+      const relY = y - BAG_CY;
+      const uBag = relX * DIR_X + relY * DIR_Y;
+      const vBag = relX * TAN_X + relY * TAN_Y;
+
+      const insideOpenThroat = (
+        !endingActive &&
+        uBag > bag.mouthCenterU - bag.curMouthRX * 0.88 &&
+        uBag < bag.mouthCenterU + bag.curMouthRX + 24 &&
+        Math.abs(vBag) < HALF_MOUTH - 2
+      );
+
+      if (!insideOpenThroat) {
+        const eu = (uBag - bodyMidU) / bodyHalfLenU;
+        const ev = vBag / bodyHalfWidV;
+        const eDist = Math.hypot(eu, ev);
+
+        if (eDist < 1.0) {
+          let nu, nv;
+          if (eDist > 0.01) {
+            nu = eu / eDist;
+            nv = ev / eDist;
+          } else {
+            nu = 1; nv = 0;
+          }
+          if (nu < -0.05) {
+            const sideSign = vBag >= 0 ? 1 : -1;
+            nu = 0.18;
+            nv = sideSign * 0.984;
+          }
+          const newU = bodyMidU + nu * bodyHalfLenU;
+          const newV = nv * bodyHalfWidV;
+          x = BAG_CX + DIR_X * newU + TAN_X * newV;
+          y = BAG_CY + DIR_Y * newU + TAN_Y * newV;
+
+          let wnx = DIR_X * (nu / bodyHalfLenU) + TAN_X * (nv / bodyHalfWidV);
+          let wny = DIR_Y * (nu / bodyHalfLenU) + TAN_Y * (nv / bodyHalfWidV);
+          const wnLen = Math.hypot(wnx, wny) || 1;
+          wnx /= wnLen; wny /= wnLen;
+          const vn = vx * wnx + vy * wny;
+          if (vn < 0) {
+            vx -= vn * wnx;
+            vy -= vn * wny;
+          }
+        }
+
+        // Seal extreme NE corner behind bag so spilled leaves always collect in accessible visible curb pockets
+        if (x > BAG_CX + 6 && y < BAG_CY - 6) {
+          if (vBag < 0) {
+            x = Math.min(x, BAG_CX - bodyHalfWidV * 0.68);
+          } else {
+            y = Math.max(y, BAG_CY + bodyHalfWidV * 0.68);
+          }
+        }
+      }
+
+      // 10) Raised Stone Curb Boundary (Zero bounce; slides along curb to build mounded corner mini-piles)
+      const pad = 8.5;
+      if (x < PLAZA_X0 + pad) {
+        x = PLAZA_X0 + pad;
+        if (vx < 0) vx = 0;
+        vy *= 0.94;
+      } else if (x > PLAZA_X1 - pad) {
+        x = PLAZA_X1 - pad;
+        if (vx > 0) vx = 0;
+        vy *= 0.94;
+      }
+      if (y < PLAZA_Y0 + pad) {
+        y = PLAZA_Y0 + pad;
+        if (vy < 0) vy = 0;
+        vx *= 0.94;
+      } else if (y > PLAZA_Y1 - pad) {
+        y = PLAZA_Y1 - pad;
+        if (vy > 0) vy = 0;
+        vx *= 0.94;
+      }
+
+      leafX[i] = x;
+      leafY[i] = y;
+      leafVX[i] = vx;
+      leafVY[i] = vy;
+
+      const spd = Math.hypot(vx, vy);
+      if (spd > 15) {
+        totalMovingEnergy += spd * leafMass[i];
+        if (leafNeighbors[i] >= 5) {
+          movingClusterLeaves++;
+          if (spd > 130 && rand() < 0.012) {
+            emitDustMote(
+              x + (rand() - 0.5) * 14,
+              y + (rand() - 0.5) * 14,
+              vx * 0.25 + (rand() - 0.5) * 40,
+              vy * 0.25 + (rand() - 0.5) * 40
+            );
+          }
+        }
+      }
+    }
+
+    if (newlyAbsorbedThisFrame > 0) {
+      triggerBagSwallowSound(bag.bagRatio, newlyAbsorbedThisFrame);
+      noteGulps(newlyAbsorbedThisFrame, linkedAbsorbed, bag);
+      if (!endingActive && absorbedCount >= TARGET_ABSORBED) {
+        startEndingSequence();
+      }
+    }
+
+    // ------------------------------------------------------------------------
+    // STEP E: Update 360 Dust Motes & Mortar-Groove Faint Streaks
+    // ------------------------------------------------------------------------
+    stepDustAndSurface(dt, windEffective, bag);
+
+    // ------------------------------------------------------------------------
+    // STEP F: Update Wind Streamlines & Procedural Audio
+    // ------------------------------------------------------------------------
+    if (windFadeAlpha > 0.01) {
+      const flowSpeedMult = 1.0 + Math.min(0.65, Math.max(0, holdTime - 1.5) * 0.32);
+      for (let i = 0; i < MAX_STREAMLINES; i++) {
+        slProgress[i] += slSpeed[i] * flowSpeedMult * dt;
+        if (slProgress[i] >= 1.0) {
+          slProgress[i] -= 1.0;
+          slOriginX[i] = pointerX;
+          slOriginY[i] = pointerY;
+          slAngle[i] = (i / MAX_STREAMLINES) * Math.PI * 2 + (rand() - 0.5) * 0.14;
+        }
+      }
+    }
+
+    const clusterMassRatio = Math.min(1.0, movingClusterLeaves / 95);
+    updateContinuousAudio(windEffective, holdTime, pointerSpeed, totalMovingEnergy, clusterMassRatio, activeSwirlCount, vortexBoost);
+  }
+
+  function stepDustAndSurface(dt, windEffective, bag) {
+    const mWorldX = bag.mouthWorldX;
+    const mWorldY = bag.mouthWorldY;
+    const bodyMidU = (bag.backU + bag.mouthU) * 0.5;
+    const bodyHalfLenU = (bag.mouthU - bag.backU) * 0.5 + 4;
+    const bodyHalfWidV = bag.bellyV + 4;
+
+    for (let i = 0; i < MAX_DUST; i++) {
+      if (puffTime[i] > 0) {
+        const t = Math.min(1, puffTime[i] + dt / (0.53 + (i % 6) * 0.038));
+        const phase = dustPhase[i];
+        const puff = t < 0.36 ? 1 - (1 - t / 0.36) ** 2 : 1 - smoothStep01((t - 0.36) / 0.64);
+        const forward = 14 + (72 + 26 * Math.sin(phase)) * puff;
+        const side = Math.cos(phase) * (15 + 40 * puff) + 19 * puff * Math.sin(t * 7);
+        dustX[i] = mWorldX + DIR_X * forward + TAN_X * side;
+        dustY[i] = mWorldY + DIR_Y * forward + TAN_Y * side;
+        dustAir[i] = puff;
+        puffTime[i] = t < 1 ? t : 0;
+        continue;
+      }
+      let x = dustX[i];
+      let y = dustY[i];
+      let vx = dustVX[i];
+      let vy = dustVY[i];
+      let air = dustAir[i];
+
+      if (windEffective) {
+        const dx = x - pointerX;
+        const dy = y - pointerY;
+        const dist = Math.hypot(dx, dy);
+        if (dist < R_WIND && dist > 2) {
+          const pushFactor = dist < R_PIN ? (holdTime > 0.25 ? 0.55 : 0.15) : getRadialWindProfile(dist);
+          const rdx = dx / dist;
+          const rdy = dy / dist;
+          vx += rdx * 980 * pushFactor * dt;
+          vy += rdy * 980 * pushFactor * dt;
+          air = Math.min(1.0, air + pushFactor * 3.2 * dt);
+        }
+      }
+
+      if (endingActive && breezeWaveProgress >= 0 && breezeWaveProgress <= 1.1) {
+        const diagPos = (x / W * 0.62 + y / H * 0.38);
+        const waveDist = Math.abs(diagPos - breezeWaveProgress);
+        if (waveDist < 0.18) {
+          const w = 1.0 - waveDist / 0.18;
+          vx += 110 * w * dt;
+          vy += 65 * w * dt;
+          air = Math.min(1.0, air + w * 2.2 * dt);
+        }
+      }
+
+      if (!endingActive) {
+        const mdx = mWorldX - x;
+        const mdy = mWorldY - y;
+        const md = Math.hypot(mdx, mdy);
+        if (md > 34 && md < 168) {
+          const pull = (1 - md / 168) * 165 * (1 + vortexBoost * 0.55);
+          vx += (mdx / md * 0.58 - mdy / md * 0.42) * pull * dt;
+          vy += (mdy / md * 0.58 + mdx / md * 0.42) * pull * dt;
+        }
+      }
+
+      const spd = Math.hypot(vx, vy);
+      if (spd > 6 && spd < 85) {
+        const relY = y - PLAZA_Y0;
+        const nearestJointY = Math.round(relY / COURSE_PX) * COURSE_PX + PLAZA_Y0;
+        const jdy = nearestJointY - y;
+        if (Math.abs(jdy) < 14) vy += jdy * 2.6 * dt;
+      }
+
+      const damp = Math.exp(-(air > 0.2 ? 3.4 : 6.8) * dt);
+      vx *= damp;
+      vy *= damp;
+      air = Math.max(0, air - dt * 0.75);
+      if (vx * vx + vy * vy < 2.0) { vx = 0; vy = 0; }
+
+      x += vx * dt;
+      y += vy * dt;
+
+      const rx = x - BAG_CX;
+      const ry = y - BAG_CY;
+      const u = rx * DIR_X + ry * DIR_Y;
+      const v = rx * TAN_X + ry * TAN_Y;
+      const eu = (u - bodyMidU) / bodyHalfLenU;
+      const ev = v / bodyHalfWidV;
+      const ed = Math.hypot(eu, ev);
+      if (ed < 1.0 && ed > 0.02) {
+        const nu = bodyMidU + (eu / ed) * bodyHalfLenU;
+        const nv = (ev / ed) * bodyHalfWidV;
+        x = BAG_CX + DIR_X * nu + TAN_X * nv;
+        y = BAG_CY + DIR_Y * nu + TAN_Y * nv;
+        vx *= 0.3; vy *= 0.3;
+      }
+
+      if (x < PLAZA_X0 + 2) { x = PLAZA_X0 + 2; vx = 0; }
+      else if (x > PLAZA_X1 - 2) { x = PLAZA_X1 - 2; vx = 0; }
+      if (y < PLAZA_Y0 + 2) { y = PLAZA_Y0 + 2; vy = 0; }
+      else if (y > PLAZA_Y1 - 2) { y = PLAZA_Y1 - 2; vy = 0; }
+
+      dustX[i] = x;
+      dustY[i] = y;
+      dustVX[i] = vx;
+      dustVY[i] = vy;
+      dustAir[i] = air;
+    }
+
+    surfaceSyncCounter++;
+    if (surfaceSyncCounter % 3 === 0) {
+      let fieldDirty = Math.abs(focusLight - paintedFocus) > 0.004;
+      const dt3 = dt * 3;
+      const dryDecay = Math.exp(-dt3 / 12.5);
+
+      for (let i = 0; i < SURF_LEN; i++) {
+        if (dryField[i] > 0.004) {
+          dryField[i] *= dryDecay;
+          if (dryField[i] <= 0.004) dryField[i] = 0;
+          fieldDirty = true;
+        }
+      }
+
+      if (windEffective) {
+        const minGX = Math.max(0, Math.floor((pointerX - R_WIND - PLAZA_X0) / SURF_CELL));
+        const maxGX = Math.min(SURF_W - 1, Math.ceil((pointerX + R_WIND - PLAZA_X0) / SURF_CELL));
+        const minGY = Math.max(0, Math.floor((pointerY - R_WIND - PLAZA_Y0) / SURF_CELL));
+        const maxGY = Math.min(SURF_H - 1, Math.ceil((pointerY + R_WIND - PLAZA_Y0) / SURF_CELL));
+        const isStage4 = holdTime >= 3.5;
+
+        for (let gy = minGY; gy <= maxGY; gy++) {
+          const wy = PLAZA_Y0 + (gy + 0.5) * SURF_CELL;
+          const dy = wy - pointerY;
+          const rowOff = gy * SURF_W;
+          for (let gx = minGX; gx <= maxGX; gx++) {
+            const wx = PLAZA_X0 + (gx + 0.5) * SURF_CELL;
+            const dx = wx - pointerX;
+            const d = Math.hypot(dx, dy);
+            if (d < R_WIND) {
+              const idx = rowOff + gx;
+              const falloff = 1.0 - (d / R_WIND) * (d / R_WIND);
+              if (sweptField[idx] < 1) {
+                sweptField[idx] = Math.min(1, sweptField[idx] + falloff * dt3 * 3.6);
+                if (focusLight > 0) fieldDirty = true;
+              }
+              if (dustField[idx] > 0.002) {
+                dustField[idx] = Math.max(0, dustField[idx] - falloff * dt3 * 1.8);
+                fieldDirty = true;
+              }
+              if (isStage4) {
+                dryField[idx] = Math.min(1.0, dryField[idx] + falloff * dt3 * 0.55);
+                fieldDirty = true;
+              }
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < TOTAL_LEAVES; i += 3) {
+        if (leafState[i] !== 0) continue;
+        const spdSq = leafVX[i] * leafVX[i] + leafVY[i] * leafVY[i];
+        if (spdSq > 5500 && leafNeighbors[i] >= 4) {
+          const gx = ((leafX[i] - PLAZA_X0) / SURF_CELL) | 0;
+          const gy = ((leafY[i] - PLAZA_Y0) / SURF_CELL) | 0;
+          if (gx >= 0 && gx < SURF_W && gy >= 0 && gy < SURF_H) {
+            const idx = gy * SURF_W + gx;
+            const jm = jointMask[idx];
+            if (jm > 0.1) {
+              dustField[idx] = Math.min(1.0, dustField[idx] + jm * 0.075);
+              fieldDirty = true;
+            }
+          }
+        }
+      }
+
+      for (let i = 0; i < MAX_DUST; i += 2) {
+        const spdSq = dustVX[i] * dustVX[i] + dustVY[i] * dustVY[i];
+        if (spdSq > 120 && spdSq < 9500) {
+          const gx = ((dustX[i] - PLAZA_X0) / SURF_CELL) | 0;
+          const gy = ((dustY[i] - PLAZA_Y0) / SURF_CELL) | 0;
+          if (gx >= 0 && gx < SURF_W && gy >= 0 && gy < SURF_H) {
+            const idx = gy * SURF_W + gx;
+            const jm = jointMask[idx];
+            if (jm > 0.1) {
+              dustField[idx] = Math.min(1.0, dustField[idx] + jm * 0.04);
+              fieldDirty = true;
+            }
+          }
+        }
+      }
+
+      if (fieldDirty) {
+        syncSurfaceTexture();
+      }
+    }
+  }
+
+  // ============================================================================
+  // 10. TIME-OF-DAY SUNLIGHT & RENDERING PIPELINE
+  // ============================================================================
+  function lerp(a, b, t) { return a + (b - a) * t; }
+  function smoothStep01(t) {
+    const c = Math.max(0, Math.min(1, t));
+    return c * c * (3 - 2 * c);
+  }
+
+  function getLightingState(tSec) {
+    const stages = [
+      { shX: 7.2, shY: 7.0, r: 230, g: 238, b: 248, a: 0.08, glint: 0.25, warm: 0.10 },
+      { shX: 5.2, shY: 5.0, r: 255, g: 245, b: 214, a: 0.12, glint: 0.85, warm: 0.35 },
+      { shX: 6.6, shY: 6.1, r: 255, g: 214, b: 148, a: 0.15, glint: 0.95, warm: 0.68 },
+      { shX: 8.0, shY: 7.2, r: 255, g: 200, b: 122, a: 0.17, glint: 1.00, warm: 0.90 }
+    ];
+
+    let s0, s1, f;
+    if (tSec < 60) {
+      s0 = stages[0]; s1 = stages[1];
+      f = smoothStep01((tSec - 35) / 25);
+    } else if (tSec < 150) {
+      s0 = stages[1]; s1 = stages[2];
+      f = smoothStep01((tSec - 115) / 35);
+    } else if (tSec < 240) {
+      s0 = stages[2]; s1 = stages[3];
+      f = smoothStep01((tSec - 200) / 40);
+    } else {
+      s0 = stages[3]; s1 = stages[3];
+      f = 0;
+    }
+
+    return {
+      shX: lerp(s0.shX, s1.shX, f),
+      shY: lerp(s0.shY, s1.shY, f),
+      r: Math.round(lerp(s0.r, s1.r, f)),
+      g: Math.round(lerp(s0.g, s1.g, f)),
+      b: Math.round(lerp(s0.b, s1.b, f)),
+      a: lerp(s0.a, s1.a, f),
+      glint: lerp(s0.glint, s1.glint, f),
+      warm: lerp(s0.warm, s1.warm, f)
+    };
+  }
+
+  function renderScene() {
+    const light = getLightingState(elapsedTime);
+    const bag = getBagDimensions();
+    const leaving = departure();
+    if (leaving > 0) {
+      const morning = getLightingState(0);
+      for (const key in morning) light[key] = lerp(light[key], morning[key], leaving);
+    }
+
+    // 1) Warm Travertine Flagstone Plaza Base
+    ctx.drawImage(stoneBaseCanvas, 0, 0, W, H);
+
+    // 2) Mortar-Joint Faint Streaks & Stage-4 Drying Overlay
+    ctx.globalAlpha = 1 - leaving;
+    ctx.drawImage(surfaceCanvas, PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.globalAlpha = 1;
+
+    // 3) Prominent Curb Step Drop-Shadow & Diagonal Soft Sunlight Beams (Fix 3)
+    renderCurbStepShadowAndSunlight(light);
+
+    // 4) Sculpted Raised Stone Curb Frame
+    ctx.drawImage(curbFrameCanvas, 0, 0, W, H);
+
+    // 5) Environmental Fine Leaf-Powder & Sand Dust Motes (360 particles)
+    renderDustMotes(light);
+    renderFinds(light);
+
+    // 6) Large Focal Bag: Cast Shadow, Wrinkled/Bulging Body, Wide-Open Mouth & Vivid Peeking Leaves (Fix 2)
+    renderBagBodyAndOpenMouth(light, bag);
+
+    // 7) High-Contrast Wide-Reaching Rotating Suction Vortex Outside & Inside Mouth (Fix 1)
+    if (!endingActive && entranceOpen() > 0) {
+      renderVisibleRotatingVortex(bag);
+    }
+
+    // 8) Mound Base Cushion Shadows + 1,200 Multi-Layered Leaves with Airborne Shadow Separation (Fix 1 & 3)
+    renderAllLeaves(light);
+
+    // 9) Upper/Back Rolled Rim Arch of Open Mouth (or Gathered Hemp-Cord Cinch + Peeking Leaf Tuft)
+    renderBagUpperMouthCollarAndCinch(bag);
+    if (weightTime < 0.8) renderReturningPowder();
+    if (endingActive) renderPerchingBird(bag);
+    if (arrivalTime < FALL_END) renderIncomingLeaves(light);
+
+    // 10) Time-of-Day Warm Sunlight Atmosphere Wash
+    ctx.save();
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.fillStyle = `rgba(${light.r}, ${light.g}, ${light.b}, ${light.a * 0.46})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.globalCompositeOperation = 'screen';
+    ctx.fillStyle = `rgba(${light.r}, ${light.g}, ${light.b}, ${light.a * 0.62})`;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+
+    // 11) Clear Press-Point Sign, Tinted Ripples & 2.4m Airflow Streamlines (Fix 1)
+    if (windFadeAlpha > 0.005) {
+      renderRadialWindField();
+    }
+    if (endingActive && breezeWaveProgress >= 0 && breezeWaveProgress <= 1.2) {
+      renderEndingSunBreeze();
+    }
+  }
+
+  function renderCurbStepShadowAndSunlight(light) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.clip();
+
+    // Distinct 3D architectural step shadow cast by raised Top & Left stone curbs onto sunken flagstones
+    const stepW = light.shX * 2.45; // ~13px to 20px crisp-to-soft step drop shadow
+    const stepH = light.shY * 2.45;
+
+    const topStepGrad = ctx.createLinearGradient(0, PLAZA_Y0, 0, PLAZA_Y0 + stepH);
+    topStepGrad.addColorStop(0.0, 'rgba(34, 26, 17, 0.34)');
+    topStepGrad.addColorStop(0.52, 'rgba(38, 29, 19, 0.19)');
+    topStepGrad.addColorStop(1.0, 'rgba(38, 29, 19, 0.0)');
+    ctx.fillStyle = topStepGrad;
+    ctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, stepH);
+
+    const leftStepGrad = ctx.createLinearGradient(PLAZA_X0, 0, PLAZA_X0 + stepW, 0);
+    leftStepGrad.addColorStop(0.0, 'rgba(34, 26, 17, 0.34)');
+    leftStepGrad.addColorStop(0.52, 'rgba(38, 29, 19, 0.19)');
+    leftStepGrad.addColorStop(1.0, 'rgba(38, 29, 19, 0.0)');
+    ctx.fillStyle = leftStepGrad;
+    ctx.fillRect(PLAZA_X0, PLAZA_Y0, stepW, PLAZA_H);
+
+    // Gentle diagonal warm sunlight beam entering from top-left across courtyard
+    const sunGrad = ctx.createLinearGradient(PLAZA_X0, PLAZA_Y0, PLAZA_X1, PLAZA_Y1);
+    sunGrad.addColorStop(0.0, `rgba(255, 248, 224, ${0.14 + light.warm * 0.06})`);
+    sunGrad.addColorStop(0.52, 'rgba(255, 245, 215, 0.05)');
+    sunGrad.addColorStop(1.0, 'rgba(84, 68, 48, 0.06)');
+    ctx.fillStyle = sunGrad;
+    ctx.fillRect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+
+    ctx.restore();
+  }
+
+  function oval(x, y, rx, ry, angle, color, edge, width = 1) {
+    ctx.beginPath();
+    ctx.ellipse(x, y, rx, ry, angle, 0, Math.PI * 2);
+    ctx.fillStyle = color;
+    ctx.fill();
+    if (edge) {
+      ctx.strokeStyle = edge;
+      ctx.lineWidth = width;
+      ctx.stroke();
+    }
+  }
+
+  function drawAcorn() {
+    const shell = ctx.createLinearGradient(-8, 0, 8, 0);
+    shell.addColorStop(0, '#99502b');
+    shell.addColorStop(0.32, '#e3a35b');
+    shell.addColorStop(0.74, '#ad5e29');
+    shell.addColorStop(1, '#713b23');
+    ctx.fillStyle = shell;
+    ctx.strokeStyle = '#64381c';
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.moveTo(-7.6, -3);
+    ctx.bezierCurveTo(-8, 7, -4, 9, 0, 11);
+    ctx.bezierCurveTo(4, 9, 8, 7, 7.6, -3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.stroke();
+    oval(-4, 2.9, 1, 3.1, -0.27, '#ffdc96');
+    ctx.beginPath();
+    ctx.moveTo(0, -7);
+    ctx.quadraticCurveTo(-0.5, -11, 3, -13);
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+    oval(0, -4.5, 9.1, 5.3, 0, '#775437', '#4d3524', 1.2);
+    ctx.strokeStyle = '#cca374';
+    ctx.lineWidth = 1.15;
+    for (let k = -1; k <= 1; k++) {
+      ctx.beginPath();
+      ctx.moveTo(k * 4.2 - 2.2, -5.8);
+      ctx.quadraticCurveTo(k * 4.2, -2.7, k * 4.2 + 2.2, -5.8);
+      ctx.stroke();
+    }
+    oval(-2.3, -7.4, 3.8, 0.85, -0.1, '#e7c28c');
+  }
+
+  function drawCone() {
+    oval(0, 1, 9.1, 14, 0, '#583923', '#513321');
+    for (let row = 0; row < 5; row++) {
+      const n = [2, 3, 4, 3, 2][row];
+      for (let col = 0; col < n; col++) {
+        const x = (col - (n - 1) / 2) * 5.3;
+        const y = 10.8 - row * 5.5 + Math.abs(x) * 0.18;
+        const a = x * 0.067;
+        oval(x, y, 3.5, 4.8, a, x > 0 ? '#875132' : '#af7041', '#58351f', 1.1);
+        oval(x - 0.5, y - 1.6, 2.3, 1.3, a, x > 0 ? '#d89c66' : '#f4c689');
+      }
+    }
+  }
+
+  function drawLadybird() {
+    oval(0, -5, 4.5, 4, 0, '#383134');
+    oval(0, 1, 7.2, 7.7, 0, '#e4462c', '#532923', 1.15);
+    ctx.beginPath();
+    ctx.moveTo(0, -6);
+    ctx.quadraticCurveTo(0.5, 0, 0, 8);
+    ctx.strokeStyle = '#52292b';
+    ctx.lineWidth = 1.15;
+    ctx.stroke();
+    for (const side of [-1, 1]) {
+      oval(side * 3.2, -1.6, 1.55, 1.55, 0, '#352a2a');
+      oval(side * 3.6, 3.4, 1.28, 1.28, 0, '#352a2a');
+      oval(side * 2.6, -6.4, 1, 0.85, 0, '#fff3cf');
+    }
+    oval(-3.6, -3.4, 2.0, 0.95, -0.56, '#ffd2a4');
+  }
+
+  function drawChalk(kind) {
+    // Two broken, slightly misregistered pastel strokes leave the stone grain visible.
+    for (let pass = 0; pass < 2; pass++) {
+      ctx.save();
+      ctx.globalAlpha *= pass ? 0.62 : 0.45;
+      ctx.translate(pass * 0.8, pass * -0.7);
+      ctx.lineWidth = pass ? 1.7 : 3.2;
+      ctx.setLineDash(pass ? [1.4, 2.4, 3.8, 2.1] : [5.2, 1.8, 2, 1.9]);
+      if (kind === 'flower') {
+        ctx.strokeStyle = '#488b80';
+        ctx.beginPath();
+        ctx.moveTo(0, 3);
+        ctx.quadraticCurveTo(3, 12, -1, 23);
+        ctx.bezierCurveTo(-13, 22, -13, 15, -13, 15);
+        ctx.quadraticCurveTo(-5, 14, -1, 22);
+        ctx.stroke();
+        for (let p = 0; p < 5; p++) {
+          const a = p * Math.PI * 0.4 - Math.PI / 2;
+          ctx.strokeStyle = pass ? '#fffbef' : '#de7791';
+          ctx.beginPath();
+          ctx.ellipse(Math.cos(a) * 9, Math.sin(a) * 9 - 5, 7, 4.8, a, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        oval(0, -5, 4.4, 4.4, 0, '#ffe587', '#fffcdf');
+      } else {
+        const pastels = ['#da7564', '#ffe78b', '#66ad96', '#6196be'];
+        for (let k = 0; k < 4; k++) {
+          ctx.strokeStyle = pastels[k];
+          ctx.beginPath();
+          ctx.arc(0, 8, 22 - 3.9 * k, Math.PI, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.strokeStyle = '#fffef0';
+        for (const x of [-16, 16]) {
+          ctx.beginPath();
+          ctx.moveTo(x - 10, 12);
+          ctx.bezierCurveTo(x - 14, 6, x - 7, 4, x - 5, 6);
+          ctx.bezierCurveTo(x - 3, -2, x + 5, 1, x + 5, 6);
+          ctx.bezierCurveTo(x + 14, 5, x + 13, 14, x + 6, 13);
+          ctx.lineTo(x - 10, 12);
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  function renderFinds(light) {
+    for (const item of finds) {
+      if (item.visible < 0.005) continue;
+      ctx.save();
+      ctx.globalAlpha = item.visible * (1 - departure());
+      ctx.translate(item.x, item.y);
+      ctx.lineCap = 'round';
+      const chalk = item.kind === 'flower' || item.kind === 'rainbow';
+      if (!chalk) {
+        const size = item.kind === 'cone' ? 12 : item.kind === 'acorn' ? 9 : 7;
+        oval(light.shX * 0.48, light.shY * 0.48, size, size * 1.24,
+          item.angle, 'rgba(64,40,19,0.24)');
+      }
+      ctx.rotate(item.angle);
+      if (chalk) drawChalk(item.kind);
+      else if (item.kind === 'acorn') drawAcorn();
+      else if (item.kind === 'cone') drawCone();
+      else drawLadybird();
+      ctx.restore();
+    }
+  }
+
+  function renderReturningPowder() {
+    ctx.save();
+    for (let i = 0; i < MAX_DUST; i++) {
+      if (puffTime[i] <= 0) continue;
+      const radius = dustSize[i] * (0.42 + 0.22 * dustAir[i]);
+      ctx.globalAlpha = Math.min(1, (1 - puffTime[i]) * 5, puffTime[i] * 12);
+      oval(dustX[i], dustY[i], radius, radius * 0.8, dustPhase[i] + puffTime[i] * 5,
+        i % 3 === 0 ? '#fff2bb' : '#efad40', '#a46022', 0.65);
+    }
+    ctx.restore();
+  }
+
+  function renderDustMotes(light) {
+    const tones = ['#c8984c', '#dbb46c', '#b4823c'];
+    for (let i = 0; i < MAX_DUST; i++) {
+      if (puffTime[i] > 0) continue;
+      const x = dustX[i];
+      const y = dustY[i];
+      const sz = dustSize[i];
+      const air = dustAir[i];
+
+      if (air > 0.18 && light.glint > 0.2) {
+        const sparkle = Math.sin(elapsedTime * 7.5 + dustPhase[i]);
+        if (sparkle > 0.35) {
+          ctx.fillStyle = `rgba(255, 242, 180, ${0.48 + sparkle * 0.45 * light.glint})`;
+          ctx.beginPath();
+          ctx.arc(x - air * 2, y - air * 2, sz * 0.74, 0, Math.PI * 2);
+          ctx.fill();
+          continue;
+        }
+      }
+      ctx.fillStyle = tones[dustTone[i]];
+      ctx.globalAlpha = 0.48 + air * 0.28;
+      ctx.fillRect(x - sz * 0.5, y - sz * 0.5, sz, sz);
+    }
+    ctx.globalAlpha = 1.0;
+  }
+
+  // Parametric Sack Contour: Limp, pinched & slack-cornered when empty (grow=0) -> Round bulging dome when full (grow=1)!
+  function traceMorphingSackContour(g, bag, extraPad) {
+    const grow = bag.grow;
+    const slack = bag.slack;
+    const mCX = bag.mouthCenterU;
+    const mRX = bag.curMouthRX + extraPad * 0.5;
+    const mRY = bag.curMouthRY + extraPad;
+    const backU = bag.backU - extraPad;
+    const bellyV = bag.bellyV + extraPad;
+    const bCU = bag.bellyCenterU;
+
+    // Empty state has inward-slumped waist & soft boxy/folded rear sack corners;
+    // Full state bows dramatically outward into a taut spherical belly!
+    const waistU = lerp(mCX, bCU, 0.52);
+    const waistV = lerp(mRY * 0.85, bellyV * 1.03, grow) + extraPad;
+    const cornerU = backU + slack * 10.0;
+    const cornerV = lerp(bellyV * 0.84, bellyV * 0.72, grow);
+    const rearApexU = backU - grow * 4.0;
+
+    g.beginPath();
+    g.moveTo(mCX, -mRY);
+    // Front waist curve (slightly slumped inward when empty, roundly convex when stuffed)
+    g.bezierCurveTo(
+      mCX - 14, -waistV * (1.0 - slack * 0.08),
+      waistU, -bellyV * (1.0 - slack * 0.14),
+      bCU, -bellyV
+    );
+    // Rear flank to top-right sack corner/dome
+    g.bezierCurveTo(
+      lerp(bCU, cornerU, 0.60), -bellyV * (1.0 - slack * 0.05),
+      cornerU, -cornerV,
+      rearApexU, 0
+    );
+    // Rear apex around bottom-right flank
+    g.bezierCurveTo(
+      cornerU, cornerV,
+      lerp(bCU, cornerU, 0.60), bellyV * (1.0 - slack * 0.05),
+      bCU, bellyV
+    );
+    // Return along lower flank to bottom-right mouth lip
+    g.bezierCurveTo(
+      waistU, bellyV * (1.0 - slack * 0.14),
+      mCX - 14, waistV * (1.0 - slack * 0.08),
+      mCX, mRY
+    );
+    // Front lower mouth lip arc
+    g.ellipse(mCX, 0, mRX, mRY, 0, Math.PI * 0.5, -Math.PI * 0.5, true);
+    g.closePath();
+  }
+
+  function renderBagBodyAndOpenMouth(light, bag) {
+    const rotAngle = bag.angle;
+    const grow = bag.grow;
+    const slack = bag.slack;
+    const bagRatio = bag.bagRatio;
+    const mCX = bag.mouthCenterU;
+    const mRX = bag.curMouthRX;
+    const mRY = bag.curMouthRY;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.clip();
+
+    // ------------------------------------------------------------------------
+    // 1) Cast Shadow on Flagstones (Flat & ground-hugging when empty -> Massive & deep when stuffed!)
+    // ------------------------------------------------------------------------
+    const shDistMult = 0.55 + grow * 2.55 + bagPulse * 0.40 + bag.hop * 1.3 + bag.breath * 0.24;
+    const domeHeightSW = grow * 18.0 + bagPulse * 5.5;
+    const shScale = 0.99 + grow * 0.18 + bagPulse * 0.04;
+
+    ctx.save();
+    ctx.translate(
+      bag.cx + light.shX * shDistMult * 1.18 + DIR_X * domeHeightSW * 1.15,
+      bag.cy + light.shY * shDistMult * 1.18 + DIR_Y * domeHeightSW * 1.15
+    );
+    ctx.rotate(rotAngle);
+    ctx.scale(shScale * 1.05, shScale * 1.05);
+    traceMorphingSackContour(ctx, bag, 3.0);
+    ctx.fillStyle = `rgba(38, 28, 17, ${0.08 + grow * 0.16})`;
+    ctx.fill();
+    ctx.restore();
+
+    ctx.save();
+    ctx.translate(
+      bag.cx + light.shX * shDistMult + DIR_X * domeHeightSW,
+      bag.cy + light.shY * shDistMult + DIR_Y * domeHeightSW
+    );
+    ctx.rotate(rotAngle);
+    ctx.scale(shScale, shScale);
+    traceMorphingSackContour(ctx, bag, 0.0);
+    ctx.fillStyle = `rgba(30, 22, 13, ${0.18 + grow * 0.28})`;
+    ctx.fill();
+    ctx.restore();
+
+    // ------------------------------------------------------------------------
+    // 2) Sack Body: Flat Wrinkled Burlap (Empty) -> Round Bulging Taut Belly (Full)
+    // ------------------------------------------------------------------------
+    ctx.save();
+    ctx.translate(bag.cx, bag.cy);
+    ctx.rotate(rotAngle);
+
+    ctx.save();
+    traceMorphingSackContour(ctx, bag, 0.0);
+
+    const wShift = Math.round(light.warm * 12);
+    const tautBright = Math.round(grow * 22 + Math.max(0, bagPulse) * 12);
+    const bodyGrad = ctx.createRadialGradient(
+      bag.bellyCenterU - 6, -bag.bellyV * (0.22 + grow * 0.16), 12 + grow * 18,
+      bag.bellyCenterU, bag.bellyV * 0.10, bag.bellyV * 1.45
+    );
+    // Slightly muted flat earth-burlap when empty -> rich sunlit round golden-canvas highlight when stuffed
+    bodyGrad.addColorStop(0.0, `rgb(${Math.min(254, 198 + wShift + tautBright)}, ${Math.min(238, 174 + (wShift >> 1) + tautBright)}, ${136 + (tautBright >> 1)})`);
+    bodyGrad.addColorStop(0.55, `rgb(${174 + wShift + (tautBright >> 2)}, ${146 + (wShift >> 1)}, 108)`);
+    bodyGrad.addColorStop(1.0, `rgb(${116 + (wShift >> 1)}, 90, 62)`);
+
+    ctx.fillStyle = bodyGrad;
+    ctx.fill();
+    ctx.clip();
+
+    // Woven burlap fiber grid bowing outward dramatically as belly fills
+    ctx.strokeStyle = 'rgba(84,62,38,' + (0.15 + bag.taut * 0.045) + ')';
+    ctx.lineWidth = 1.15;
+    const bowFactor = 0.65 + grow * 0.65 + bagPulse * 0.20 + bag.breath * 0.04;
+    for (let s = -150; s <= 150; s += 12) {
+      ctx.beginPath();
+      ctx.moveTo(mCX + 14, s * 0.60);
+      ctx.quadraticCurveTo(bag.bellyCenterU, s * bowFactor, bag.backU - 8, s * 0.48);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(s * 0.95, -bag.bellyV * 1.1);
+      ctx.quadraticCurveTo(s * 0.95 - (8 + grow * 32), 0, s * 0.95, bag.bellyV * 1.1);
+      ctx.stroke();
+    }
+
+    // PROMINENT LIMP CLOTH WRINKLES & SLACK FOLDS when empty/partially filled (Fix 2: くたっと平たくシワが寄った形)
+    if (slack > 0.04) {
+      const wrinkleFolds = [
+        { u0: mCX - 18, v0: -44, cu: bag.bellyCenterU + 6,  cv: -22, u1: bag.backU + 22, v1: -36 },
+        { u0: mCX - 26, v0: -14, cu: bag.bellyCenterU - 8,  cv: -4,  u1: bag.backU + 16, v1: -12 },
+        { u0: mCX - 24, v0: 18,  cu: bag.bellyCenterU - 4,  cv: 6,   u1: bag.backU + 20, v1: 22 },
+        { u0: mCX - 16, v0: 46,  cu: bag.bellyCenterU + 8,  cv: 28,  u1: bag.backU + 26, v1: 42 },
+        // Transverse slack collapse creases across the flat empty belly
+        { u0: bag.bellyCenterU + 16, v0: -52, cu: bag.bellyCenterU + 4,  cv: 0, u1: bag.bellyCenterU + 18, v1: 50 },
+        { u0: bag.bellyCenterU - 18, v0: -46, cu: bag.bellyCenterU - 30, cv: 2, u1: bag.bellyCenterU - 16, v1: 44 }
+      ];
+
+      ctx.lineCap = 'round';
+      for (let w = 0; w < wrinkleFolds.length; w++) {
+        const wf = wrinkleFolds[w];
+        // Deep fold valley shadow
+        ctx.strokeStyle = `rgba(74, 52, 30, ${slack * 0.42})`;
+        ctx.lineWidth = 3.2 * slack + 0.8;
+        ctx.beginPath();
+        ctx.moveTo(wf.u0, wf.v0);
+        ctx.quadraticCurveTo(wf.cu, wf.cv, wf.u1, wf.v1);
+        ctx.stroke();
+
+        // Adjacent lit cloth fold ridge (gives unmistakable 3D crumpled fabric relief!)
+        ctx.strokeStyle = `rgba(236, 216, 180, ${slack * 0.46})`;
+        ctx.lineWidth = 1.9 * slack + 0.5;
+        ctx.beginPath();
+        ctx.moveTo(wf.u0 - 1.8, wf.v0 - 2.0);
+        ctx.quadraticCurveTo(wf.cu - 1.8, wf.cv - 2.2, wf.u1 - 1.8, wf.v1 - 2.0);
+        ctx.stroke();
+      }
+    }
+
+    // TAUT RADIAL TENSION LINES & ROUND DOME HIGHLIGHT as belly swells full (Fix 2: 腹が丸く張り出す)
+    if (grow > 0.25) {
+      const taut = (grow - 0.25) / 0.75;
+      const crownGlow = ctx.createRadialGradient(
+        bag.bellyCenterU + 4, -bag.bellyV * 0.28, 4,
+        bag.bellyCenterU + 4, -bag.bellyV * 0.28, bag.bellyV * 0.72
+      );
+      crownGlow.addColorStop(0.0, `rgba(255, 246, 222, ${taut * 0.26 + Math.max(0, bagPulse) * 0.12})`);
+      crownGlow.addColorStop(1.0, 'rgba(255, 246, 222, 0.0)');
+      ctx.fillStyle = crownGlow;
+      ctx.fillRect(bag.backU - 10, -bag.bellyV - 10, 260, bag.bellyV * 2 + 20);
+
+      // Short taut tension gathers pulling radially from the stretched mouth collar
+      ctx.strokeStyle = `rgba(92, 68, 42, ${taut * 0.26})`;
+      ctx.lineWidth = 1.5;
+      for (let g = -3; g <= 3; g++) {
+        if (g === 0) continue;
+        const gv = g * (mRY * 0.24);
+        ctx.beginPath();
+        ctx.moveTo(mCX - mRX * 0.7, gv);
+        ctx.quadraticCurveTo(mCX - mRX - 14, gv * 1.18, mCX - mRX - 28, gv * 1.32);
+        ctx.stroke();
+      }
+    }
+
+    // Side structural stitched seams curving out with belly fullness
+    ctx.strokeStyle = 'rgba(78, 56, 34, 0.36)';
+    ctx.setLineDash([5, 3.5]);
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.moveTo(mCX, -mRY * 0.96);
+    ctx.quadraticCurveTo(bag.bellyCenterU, -bag.bellyV * 0.93, bag.backU * 0.94, -bag.bellyV * 0.22);
+    ctx.moveTo(mCX, mRY * 0.96);
+    ctx.quadraticCurveTo(bag.bellyCenterU, bag.bellyV * 0.93, bag.backU * 0.94, bag.bellyV * 0.22);
+    ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.restore();
+
+    // Crisp outer sack silhouette stroke
+    traceMorphingSackContour(ctx, bag, 0.0);
+    ctx.strokeStyle = 'rgba(68, 48, 28, 0.78)';
+    ctx.lineWidth = 2.2;
+    ctx.stroke();
+
+    // ------------------------------------------------------------------------
+    // 3) Wide-Open 3D Elliptical Mouth & Vivid Leaves Peeking Out (Fix 2)
+    // ------------------------------------------------------------------------
+    if (cinchProgress < 0.96) {
+      // Outer collar base shadow
+      ctx.beginPath();
+      ctx.ellipse(mCX, 0, mRX + 5.5, mRY + 5.5, 0, 0, Math.PI * 2);
+      ctx.fillStyle = '#654a2e';
+      ctx.fill();
+
+      // A) Wide-Open Elliptical Interior Cavity
+      ctx.save();
+      ctx.beginPath();
+      ctx.ellipse(mCX, 0, mRX, mRY, 0, 0, Math.PI * 2);
+
+      const cavGrad = ctx.createLinearGradient(mCX - mRX, -12, mCX + mRX, 12);
+      cavGrad.addColorStop(0.0, '#1c120a');
+      cavGrad.addColorStop(0.55, '#2e1f13');
+      cavGrad.addColorStop(1.0, '#483320');
+      ctx.fillStyle = cavGrad;
+      ctx.fill();
+      ctx.clip();
+
+      // Interior woven lining ribs (visible when empty)
+      ctx.strokeStyle = 'rgba(116, 86, 56, 0.24)';
+      ctx.lineWidth = 1.3;
+      for (let r = -4; r <= 4; r++) {
+        ctx.beginPath();
+        ctx.moveTo(mCX - mRX - 8, r * 15);
+        ctx.quadraticCurveTo(mCX, r * 18, mCX + mRX + 8, r * 14);
+        ctx.stroke();
+      }
+
+      // Colorful Stacked Autumn Leaf Strata Inside the Open Mouth
+      if (absorbedCount > 0) {
+        const fillLevel = Math.min(1.0, Math.pow(bagRatio, 0.68));
+        const bounceShift = innerPileBounce * 4.0;
+        const numStrata = Math.min(8, 1 + Math.floor(fillLevel * 7.5));
+        const strataPalette = ['#8c441c', '#b44828', '#ce6e1e', '#e09620', '#ea8426', '#f2be2c', '#f8d64e', '#e45c3c'];
+        const maxCrestU = lerp(mCX - mRX * 0.38, mCX + mRX * 0.92, fillLevel) + bounceShift;
+
+        for (let s = 0; s < numStrata; s++) {
+          const sf = (s + 1) / numStrata;
+          const edgeU = lerp(mCX - mRX * 0.70, maxCrestU, sf);
+          const archCurve = 14 + sf * 12;
+
+          ctx.beginPath();
+          ctx.moveTo(mCX - mRX - 12, -mRY - 8);
+          ctx.lineTo(edgeU + 3.0, -mRY - 8);
+          ctx.quadraticCurveTo(edgeU + archCurve + 3.0, 0, edgeU + 3.0, mRY + 8);
+          ctx.lineTo(mCX - mRX - 12, mRY + 8);
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(20, 11, 5, 0.44)';
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.moveTo(mCX - mRX - 12, -mRY - 8);
+          ctx.lineTo(edgeU, -mRY - 8);
+          ctx.quadraticCurveTo(edgeU + archCurve, 0, edgeU, mRY + 8);
+          ctx.lineTo(mCX - mRX - 12, mRY + 8);
+          ctx.closePath();
+          ctx.fillStyle = strataPalette[s % strataPalette.length];
+          ctx.fill();
+        }
+
+        // Crisp Individual Vivid Autumn Leaves Packed Inside the Cavity
+        const drawLeaves = innerLeafCount;
+        const leafScaleBoost = 0.86 + fillLevel * 0.30;
+        for (let k = 0; k < drawLeaves; k++) {
+          const slot = (innerLeafWritePtr - drawLeaves + k + MAX_INNER_LEAVES) % MAX_INNER_LEAVES;
+          const kf = (k + 1) / Math.max(1, drawLeaves);
+          const lu = lerp(mCX - mRX * 0.65, maxCrestU - 2, innerLeafU[slot] * 0.50 + kf * 0.50);
+          const lv = innerLeafV[slot] * (mRY * 0.88);
+          const sc = innerLeafScale[slot] * leafScaleBoost;
+
+          ctx.save();
+          ctx.translate(lu, lv);
+          ctx.rotate(innerLeafAng[slot]);
+          ctx.scale(sc, sc * 0.88);
+          ctx.drawImage(shadowSprites[innerLeafShape[slot]], -SPRITE_W * 0.5 + 1.8, -SPRITE_H * 0.5 + 1.8, SPRITE_W, SPRITE_H);
+          ctx.drawImage(leafSprites[innerLeafSprite[slot]], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+          ctx.restore();
+        }
+      }
+
+      // Soft upper-back hood rim shadow (kept subtle in center so bright leaves shine vividly!)
+      const rimShadow = ctx.createRadialGradient(
+        mCX + mRX * 0.32, 0, mRY * 0.38,
+        mCX - mRX * 0.18, 0, mRY * 1.15
+      );
+      rimShadow.addColorStop(0.0, 'rgba(18, 11, 5, 0.0)');
+      rimShadow.addColorStop(0.76, 'rgba(18, 11, 5, 0.14)');
+      rimShadow.addColorStop(1.0, 'rgba(14, 8, 3, 0.56)');
+      ctx.fillStyle = rimShadow;
+      ctx.fillRect(mCX - mRX - 4, -mRY - 4, mRX * 2 + 8, mRY * 2 + 8);
+
+      // Instant-of-swallow Gulp Ripple Rings
+      for (let g = 0; g < MAX_GULP_RINGS; g++) {
+        const age = gulpRingAge[g];
+        if (age < 1.0) {
+          const ease = 1.0 - (1.0 - age) * (1.0 - age);
+          ctx.beginPath();
+          ctx.ellipse(
+            mCX + (1.0 - ease) * 8,
+            gulpRingV[g],
+            10 + ease * (mRX * 0.76),
+            16 + ease * (mRY * 0.68),
+            0, 0, Math.PI * 2
+          );
+          ctx.strokeStyle = `rgba(255, 240, 186, ${(1.0 - age) * 0.62})`;
+          ctx.lineWidth = 2.4 * (1.0 - age * 0.5);
+          ctx.stroke();
+        }
+      }
+
+      ctx.restore(); // End interior cavity clip
+
+      // B) Front / Lower Rolled Canvas Mouth Collar
+      ctx.beginPath();
+      ctx.ellipse(mCX, 0, mRX + 1.8, mRY + 1.8, 0, -Math.PI * 0.52, Math.PI * 0.52, false);
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#654a2e';
+      ctx.lineWidth = 10.0;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#cfb48a';
+      ctx.lineWidth = 6.4;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(mCX - 0.8, 0, mRX + 1.0, mRY + 1.0, 0, -Math.PI * 0.46, Math.PI * 0.46, false);
+      ctx.strokeStyle = 'rgba(255, 246, 224, 0.52)';
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      // C) Unclipped Overflowing Leaf Tips Peeking Vividly Out Over the Front Lip as Bag Fills! (Fix 2)
+      if (bagRatio > 0.28 && innerLeafCount > 4) {
+        const peekRatio = Math.min(1.0, (bagRatio - 0.28) / 0.65);
+        const peekCount = Math.min(18, Math.floor(peekRatio * 18) + 2);
+        const bounceOut = innerPileBounce * 3.5;
+
+        for (let p = 0; p < peekCount; p++) {
+          const slot = (innerLeafWritePtr - 1 - p * 3 + MAX_INNER_LEAVES * 4) % MAX_INNER_LEAVES;
+          const vFrac = ((p / Math.max(1, peekCount - 1)) - 0.5) * 1.55;
+          if (Math.abs(vFrac) > 0.82) continue;
+          const lipCurveU = mCX + Math.cos(vFrac * Math.PI * 0.5) * mRX * (0.72 + peekRatio * 0.34) + bounceOut;
+          const lipV = vFrac * mRY * 0.88;
+          const sc = (0.85 + (p % 3) * 0.12) * (0.75 + peekRatio * 0.32);
+
+          ctx.save();
+          ctx.translate(lipCurveU, lipV);
+          ctx.rotate(innerLeafAng[slot] * 0.4 + vFrac * 0.5);
+          ctx.scale(sc, sc * 0.92);
+          ctx.drawImage(shadowSprites[innerLeafShape[slot]], -SPRITE_W * 0.5 + 2.2, -SPRITE_H * 0.5 + 2.2, SPRITE_W, SPRITE_H);
+          ctx.drawImage(leafSprites[innerLeafSprite[slot]], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+          ctx.restore();
+        }
+      }
+    }
+
+    ctx.restore();
+    ctx.restore();
+  }
+
+  function renderBagUpperMouthCollarAndCinch(bag) {
+    const rotAngle = bag.angle;
+    const mCX = bag.mouthCenterU;
+    const mRX = bag.curMouthRX;
+    const mRY = bag.curMouthRY;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.clip();
+
+    ctx.translate(bag.cx, bag.cy);
+    ctx.rotate(rotAngle);
+
+    // 1) Upper / Back Rolled Canvas Rim Arch
+    if (cinchProgress < 0.90) {
+      ctx.beginPath();
+      ctx.ellipse(mCX, 0, mRX + 1.8, mRY + 1.8, 0, Math.PI * 0.48, Math.PI * 1.52, false);
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#60452b';
+      ctx.lineWidth = 10.8;
+      ctx.stroke();
+
+      ctx.strokeStyle = '#e2ca9f';
+      ctx.lineWidth = 7.2;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.ellipse(mCX - 1.0, -1.0, mRX + 1.8, mRY + 1.2, 0, Math.PI * 0.56, Math.PI * 1.44, false);
+      ctx.strokeStyle = 'rgba(255, 250, 236, 0.72)';
+      ctx.lineWidth = 2.4;
+      ctx.stroke();
+    }
+
+    // 2) Ending Hemp-Cord Cinch, Ruffled Neck & Colorful Leaf Tips Peeking from Tied Top!
+    if (cinchProgress > 0.12) {
+      const ca = Math.min(1.0, (cinchProgress - 0.12) / 0.88);
+      const neckU = mCX + 3 * ca;
+
+      if (ca > 0.35) {
+        const ra = (ca - 0.35) / 0.65;
+        ctx.save();
+        ctx.translate(neckU + 10 * ra, 0);
+
+        // Gathered cloth pleats
+        ctx.fillStyle = '#cbb088';
+        ctx.strokeStyle = '#6e5236';
+        ctx.lineWidth = 1.4;
+        const pleats = 7;
+        for (let p = 0; p < pleats; p++) {
+          const pf = (p / (pleats - 1)) - 0.5;
+          const pAng = pf * 1.2;
+          ctx.beginPath();
+          ctx.moveTo(-7, pf * 15);
+          ctx.quadraticCurveTo(12 * ra, Math.sin(pAng) * 26 * ra, 18 * ra, Math.sin(pAng) * 20 * ra);
+          ctx.quadraticCurveTo(10 * ra, pf * 10, -7, pf * 8);
+          ctx.fill();
+          ctx.stroke();
+        }
+
+        // Vivid colorful leaf tips peeking charmingly out of the tied ruffle!
+        for (let k = 0; k < 5; k++) {
+          const kf = (k / 4) - 0.5;
+          const spIdx = (k % 4) * 15 + k * 3 + 2;
+          ctx.save();
+          ctx.translate(14 * ra, kf * 18 * ra);
+          ctx.rotate(kf * 0.8);
+          ctx.scale(0.75 * ra, 0.72 * ra);
+          ctx.drawImage(leafSprites[spIdx], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+          ctx.restore();
+        }
+        ctx.restore();
+      }
+
+      ctx.save();
+      ctx.globalAlpha = ca;
+      ctx.lineCap = 'round';
+      ctx.strokeStyle = '#6b4e2e';
+      ctx.lineWidth = 7.5;
+      ctx.beginPath();
+      ctx.moveTo(neckU - 1, -mRY - 2);
+      ctx.lineTo(neckU - 1, mRY + 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = '#e2c58e';
+      ctx.lineWidth = 3.6;
+      ctx.beginPath();
+      ctx.moveTo(neckU - 2.4, -mRY - 1);
+      ctx.lineTo(neckU - 2.4, mRY + 1);
+      ctx.moveTo(neckU + 1.0, -mRY - 1);
+      ctx.lineTo(neckU + 1.0, mRY + 1);
+      ctx.stroke();
+
+      if (ca > 0.55) {
+        const ba = (ca - 0.55) / 0.45;
+        ctx.strokeStyle = '#dab97c';
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.ellipse(neckU + 2, -11 * ba, 5 * ba, 8.5 * ba, -0.35, 0, Math.PI * 2);
+        ctx.ellipse(neckU + 2, 11 * ba, 5 * ba, 8.5 * ba, 0.35, 0, Math.PI * 2);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(neckU, 0);
+        ctx.quadraticCurveTo(neckU + 11 * ba, -7 * ba, neckU + 17 * ba, -13 * ba);
+        ctx.moveTo(neckU, 0);
+        ctx.quadraticCurveTo(neckU + 11 * ba, 8 * ba, neckU + 16 * ba, 15 * ba);
+        ctx.stroke();
+
+        ctx.fillStyle = '#c5a265';
+        ctx.strokeStyle = '#6b4e2e';
+        ctx.lineWidth = 1.3;
+        ctx.beginPath();
+        ctx.arc(neckU, 0, 4.2 * ba, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    ctx.restore();
+  }
+
+  // Wide-Reaching, High-Contrast Rotating Suction Vortex Extending Outside the Mouth (Fix 1)
+  function renderVisibleRotatingVortex(bag) {
+    const rotAngle = bag.angle;
+    const mCX = bag.mouthCenterU;
+    const mRX = bag.curMouthRX;
+    const mRY = bag.curMouthRY;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.clip();
+
+    ctx.globalAlpha = entranceOpen();
+    ctx.translate(bag.cx, bag.cy);
+    ctx.rotate(rotAngle);
+    ctx.lineCap = 'round';
+
+    const outerReach = 148 + vortexBoost * 24 + eddyStrength * 64;
+
+    // 1) Outer & Mid Rotating Whirlpool Rings Extending Clearly Outside the Bag Opening!
+    const ringConfigs = [
+      { uOff: 44, rx: outerReach * 0.68, ry: outerReach * 0.88, speed: 0.95, segs: 4, arcLen: 0.72, alpha: 0.34 },
+      { uOff: 22, rx: mRX * 1.45,        ry: mRY * 1.24,        speed: 1.30, segs: 4, arcLen: 0.82, alpha: 0.42 },
+      { uOff: 2,  rx: mRX * 0.78,        ry: mRY * 0.78,        speed: 1.75, segs: 3, arcLen: 1.10, alpha: 0.48 }
+    ];
+
+    for (let r = 0; r < ringConfigs.length; r++) {
+      const rc = ringConfigs[r];
+      const spin = vortexSpinPhase * rc.speed + r * 0.9;
+      for (let s = 0; s < rc.segs; s++) {
+        const a0 = spin + (s / rc.segs) * Math.PI * 2;
+        const a1 = a0 + rc.arcLen;
+        // Skip segments swinging deep behind the rear burlap hood
+        const midA = (a0 + a1) * 0.5;
+        const sampleU = mCX + rc.uOff + Math.cos(midA) * rc.rx;
+        if (sampleU < mCX - mRX * 0.55) continue;
+
+        // Dual-tone contrast stroke: cool slate-teal air shadow + luminous ivory air crest
+        ctx.beginPath();
+        ctx.ellipse(mCX + rc.uOff, 0, rc.rx, rc.ry, 0, a0, a1);
+        ctx.strokeStyle = `rgba(38, 108, 138, ${(rc.alpha * 0.85) + vortexBoost * 0.22})`;
+        ctx.lineWidth = 3.4 + vortexBoost * 1.0;
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.ellipse(mCX + rc.uOff - 1.0, -0.8, rc.rx, rc.ry, 0, a0, a1);
+        ctx.strokeStyle = `rgba(244, 253, 255, ${rc.alpha + vortexBoost * 0.26})`;
+        ctx.lineWidth = 1.7 + vortexBoost * 0.6;
+        ctx.stroke();
+      }
+    }
+
+    // 2) 7 Sweeping Logarithmic Spiral Airflow Bands from Plaza Outside Mouth into Throat
+    const armCount = 7;
+    const STEPS = 20;
+
+    for (let a = 0; a < armCount; a++) {
+      const baseAng = vortexSpinPhase + (a / armCount) * Math.PI * 2;
+
+      for (let seg = 0; seg < STEPS; seg++) {
+        const t0 = seg / STEPS;
+        const t1 = (seg + 1) / STEPS;
+
+        const th0 = baseAng - t0 * 2.65;
+        const th1 = baseAng - t1 * 2.65;
+
+        const cU0 = mCX + t0 * 54;
+        const cU1 = mCX + t1 * 54;
+
+        const rU0 = lerp(mRX * 0.28, outerReach * 0.84, t0);
+        const rV0 = lerp(mRY * 0.28, outerReach * 0.98, t0);
+        const rU1 = lerp(mRX * 0.28, outerReach * 0.84, t1);
+        const rV1 = lerp(mRY * 0.28, outerReach * 0.98, t1);
+
+        const u0 = cU0 + Math.cos(th0) * rU0;
+        const v0 = Math.sin(th0) * rV0;
+        const u1 = cU1 + Math.cos(th1) * rU1;
+        const v1 = Math.sin(th1) * rV1;
+
+        const rearFade = smoothStep01((Math.min(u0, u1) - (mCX - mRX * 0.68)) / 24);
+        if (rearFade < 0.04) continue;
+
+        const tipFade = Math.sin(Math.pow(t0, 0.72) * Math.PI);
+        const baseAlpha = rearFade * (0.16 + tipFade * (0.36 + vortexBoost * 0.26));
+
+        // Cool-teal contrast under-ribbon (never washes out on bright stone!)
+        ctx.beginPath();
+        ctx.moveTo(u0 + 0.8, v0 + 0.8);
+        ctx.lineTo(u1 + 0.8, v1 + 0.8);
+        ctx.strokeStyle = `rgba(36, 106, 136, ${baseAlpha * 0.82})`;
+        ctx.lineWidth = (2.6 + (1.0 - t0) * 1.4) + vortexBoost * 0.9;
+        ctx.stroke();
+
+        // Crisp luminous sky-ivory upper airflow filament
+        ctx.beginPath();
+        ctx.moveTo(u0, v0);
+        ctx.lineTo(u1, v1);
+        ctx.strokeStyle = `rgba(242, 252, 255, ${Math.min(0.92, baseAlpha * 1.25)})`;
+        ctx.lineWidth = (1.3 + (1.0 - t0) * 0.9) + vortexBoost * 0.5;
+        ctx.stroke();
+      }
+    }
+
+    // 3) 30 Orbiting Vortex Air & Leaf-Fleck Tracers Whirling Visibly from Outside into the Mouth
+    for (let m = 0; m < VORTEX_MOTES; m++) {
+      const p = vmProgress[m];
+      const th = vmTheta[m];
+      const cU = mCX + p * 52;
+      const rU = lerp(mRX * 0.22, outerReach * 0.82, p);
+      const rV = lerp(mRY * 0.24, outerReach * 0.95, p);
+      const u = cU + Math.cos(th) * rU;
+      const v = Math.sin(th) * rV;
+
+      const rearFade = smoothStep01((u - (mCX - mRX * 0.65)) / 18);
+      if (rearFade < 0.05) continue;
+
+      const tangU = -Math.sin(th) * 6.5 * (0.45 + p * 0.55);
+      const tangV = Math.cos(th) * 7.8 * (0.45 + p * 0.55);
+      const mAlpha = rearFade * Math.sin(p * Math.PI) * (0.58 + vortexBoost * 0.34);
+
+      ctx.beginPath();
+      ctx.moveTo(u - tangU, v - tangV);
+      ctx.lineTo(u + tangU * 0.45, v + tangV * 0.45);
+      if (m % 3 === 0) {
+        ctx.strokeStyle = `rgba(230, 146, 38, ${mAlpha})`; // Tumbling amber leaf fleck
+        ctx.lineWidth = 2.4;
+      } else if (m % 3 === 1) {
+        ctx.strokeStyle = `rgba(42, 118, 148, ${mAlpha * 0.9})`; // Cool breeze streak
+        ctx.lineWidth = 2.2;
+      } else {
+        ctx.strokeStyle = `rgba(246, 253, 255, ${mAlpha})`; // Bright air glint
+        ctx.lineWidth = 1.9;
+      }
+      ctx.stroke();
+    }
+
+    ctx.restore();
+  }
+
+  function renderAllLeaves(light) {
+    // 1) Draw Soft Mound Base Cushion Shadows beneath dense leaf piles & corner mini-piles (Fix 3)
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(PLAZA_X0, PLAZA_Y0, PLAZA_W, PLAZA_H);
+    ctx.clip();
+
+    for (let gy = 0; gy < GRID_ROWS; gy++) {
+      const rowOff = gy * GRID_COLS;
+      for (let gx = 0; gx < GRID_COLS; gx++) {
+        const cnt = gridCount[rowOff + gx];
+        if (cnt >= 4) {
+          const wx = (gx + 0.5) * CELL_SIZE + light.shX * 0.55;
+          const wy = (gy + 0.5) * CELL_SIZE + light.shY * 0.55;
+          const rad = 34 + Math.min(34, cnt * 2.1);
+          ctx.globalAlpha = Math.min(0.85, 0.24 + cnt * 0.045);
+          ctx.drawImage(moundShadowStamp, wx - rad, wy - rad, rad * 2, rad * 2);
+        }
+      }
+    }
+    ctx.globalAlpha = 1.0;
+    ctx.restore();
+
+    // 2) Bucket-Sort Active Leaves into 10 Vertical Pile-Height Tiers + Throat Swirl
+    tierHead.fill(-1);
+    let throatCount = 0;
+
+    for (let i = 0; i < TOTAL_LEAVES; i++) {
+      if (leafState[i] !== 0) continue;
+      if (leafVortexScale[i] < 0.96 && !endingActive) {
+        throatList[throatCount++] = i;
+      } else {
+        // Combine pile dome stack height + airborne lift so wind-lifted leaves also sort naturally over grounded neighbors!
+        const combinedElev = Math.min(0.999, leafStackH[i] * 0.82 + leafLift[i] * 0.36);
+        let t = (combinedElev * HEIGHT_TIERS) | 0;
+        if (t < 0) t = 0; else if (t >= HEIGHT_TIERS) t = HEIGHT_TIERS - 1;
+        tierNext[i] = tierHead[t];
+        tierHead[t] = i;
+      }
+    }
+
+    for (let k = 0; k < throatCount; k++) {
+      drawSingleLeaf(throatList[k], light, true);
+    }
+
+    for (let t = 0; t < HEIGHT_TIERS; t++) {
+      let i = tierHead[t];
+      while (i !== -1) {
+        drawSingleLeaf(i, light, false);
+        i = tierNext[i];
+      }
+    }
+  }
+
+  function drawSingleLeaf(i, light, inThroat) {
+    let x = leafX[i];
+    let y = leafY[i];
+
+    if (pointerDown && !endingActive && holdTime >= 1.5 && leafLocked[i]) {
+      const vibAmp = Math.min(0.85, (holdTime - 1.5) * 0.55);
+      x += Math.sin(elapsedTime * 54 + i * 2.1) * vibAmp;
+      y += Math.cos(elapsedTime * 49 + i * 1.7) * vibAmp;
+    }
+
+    const h = leafStackH[i];          // 0..1 pile mound height
+    const lift = leafLift[i];         // 0..1 wind airborne lift (Fix 1)
+    const pinned = leafDirectlyPinned[i];
+    const vScale = leafVortexScale[i];
+    const opacity = 1 - departure();
+    // A passing glint tilts a resting blade without displacing its physical centre.
+    let gleam = 0, flutter = 0, glintPosition = 0;
+    if (focusLight > 0.01 && !endingActive && !inThroat && !pinned && !leafLocked[i] &&
+        lift < 0.12 && leafVX[i] * leafVX[i] + leafVY[i] * leafVY[i] < 225) {
+      const cycle = 6.5 + 0.33 * (i % 7);
+      const phase = (elapsedTime + leafFlutter[i] * 1.13 + (W - x + y) * 0.002) % cycle;
+      if (phase < 1.36) {
+        glintPosition = phase / 1.36;
+        gleam = focusLight * Math.sin(Math.PI * glintPosition) ** 2;
+        flutter = gleam * Math.sin(glintPosition * Math.PI * 3.5);
+      }
+    }
+
+    // 3D Vertical Screen Lift: pile crest mounds upward AND wind-blown leaves physically float up off the stone!
+    const moundUpPx = pinned ? 0 : h * 5.2;
+    const airFloatPx = pinned ? 0 : lift * 7.5;
+    const drawX = x - (moundUpPx * 0.25 + airFloatPx * 0.42) * vScale + flutter * 1.55;
+    const drawY = y - (moundUpPx * 0.58 + airFloatPx * 0.72) * vScale - gleam * 2.3;
+
+    // Shadow Separation:
+    // - Inter-layer pile overlap shadow (`h`) offsets crisply onto the tier below so pile strata read clearly;
+    // - Wind-lifted leaves (`lift`) separate dramatically from their cast shadow on the stone below!
+    const baseHeightLift = pinned ? 0.14 : (0.42 + h * 1.05);
+    const sxOff = (light.shX * baseHeightLift + lift * 13.5) * vScale;
+    const syOff = (light.shY * baseHeightLift + lift * 14.5) * vScale;
+
+    // Subtle 3D aerodynamic flutter tilt when airborne
+    const tiltCos = lift > 0.05 ? (0.90 + 0.10 * Math.cos(elapsedTime * 16.0 + leafFlutter[i])) : 1.0;
+    const elevScale = 1.0 + h * 0.12 + lift * 0.11;
+    const scX = leafScaleX[i] * vScale * elevScale;
+    const scY = leafScaleY[i] * vScale * elevScale * tiltCos;
+    const ang = leafAngle[i] + 0.19 * flutter;
+    const shape = leafShape[i];
+
+    // Select 3-tier shaded/mid/sunlit-crest sprite so piles have unmistakable 3D dome volume!
+    let tierShade = 1;
+    if (lift > 0.35 || h > 0.56) tierShade = 2;       // Sunlit crest / floating leaf
+    else if (h > 0.06 && h < 0.28 && lift < 0.1) tierShade = 0; // Shaded lower pile base skirt
+    const spriteIdx = shape * 15 + leafColor[i] * 3 + tierShade;
+
+    if (gleam > 0.01) {
+      ctx.save();
+      ctx.translate(drawX + (glintPosition - 0.5) * 21, drawY);
+      ctx.rotate(0.74);
+      ctx.scale(1, 0.26);
+      const beam = ctx.createRadialGradient(0, 0, 1, 0, 0, 56);
+      beam.addColorStop(0, '#fff9d8');
+      beam.addColorStop(1, 'rgba(255,249,215,0)');
+      ctx.fillStyle = beam;
+      ctx.globalAlpha = gleam * 0.59;
+      ctx.fillRect(-56, -56, 112, 112);
+      ctx.restore();
+    }
+    if (!inThroat) {
+      // 1) Cast shadow (separates wide & softens slightly when airborne; rich layer-overlap shadow in piles)
+      ctx.save();
+      ctx.translate(x + sxOff, y + syOff);
+      ctx.rotate(ang);
+      const shSpread = 1.0 + lift * 0.10;
+      ctx.scale(scX * shSpread, scY * shSpread);
+      ctx.globalAlpha = opacity * Math.max(0.28, Math.min(0.95, (0.62 + h * 0.34) * (1.0 - lift * 0.32)));
+      ctx.drawImage(shadowSprites[shape], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+      ctx.restore();
+
+      // 2) Tight inter-layer contact rim occlusion on stacked pile leaves (`h > 0.20` and not high airborne)
+      if (h > 0.20 && lift < 0.25 && !pinned) {
+        ctx.save();
+        ctx.translate(drawX + 1.8, drawY + 2.1);
+        ctx.rotate(ang);
+        ctx.scale(scX * 1.02, scY * 1.02);
+        ctx.globalAlpha = opacity * Math.min(0.58, h * 0.56);
+        ctx.drawImage(shadowSprites[shape], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+        ctx.restore();
+      }
+    }
+
+    // 3) Crisp autumn leaf blade
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.translate(drawX, drawY);
+    ctx.rotate(ang);
+    ctx.scale(scX, scY);
+    ctx.drawImage(leafSprites[spriteIdx], -SPRITE_W * 0.5, -SPRITE_H * 0.5, SPRITE_W, SPRITE_H);
+    if (gleam > 0.01) {
+      traceLeafShapePath(ctx, shape);
+      ctx.clip();
+      const p = glintPosition * 34 - 17;
+      const line = ctx.createLinearGradient(p - 5, -2, p + 5, 2);
+      line.addColorStop(0, 'rgba(255,252,214,0)');
+      line.addColorStop(0.5, '#fffee6');
+      line.addColorStop(1, 'rgba(255,252,214,0)');
+      ctx.globalAlpha = gleam * 0.88;
+      ctx.fillStyle = line;
+      ctx.fillRect(-14, -10, 28, 20);
+    }
+    ctx.restore();
+  }
+
+  // Clear Press-Point Sign, Tinted Breeze Ripples & High-Contrast 2.4m Airflow Streamlines (Fix 1)
+  function renderRadialWindField() {
+    ctx.save();
+    const alpha = windFadeAlpha;
+    const cx = pointerX;
+    const cy = pointerY;
+    const s3Factor = holdTime >= 1.5 ? Math.min(1.0, (holdTime - 1.5) / 0.8) : 0.0;
+    const s4Factor = holdTime >= 3.5 ? Math.min(1.0, (holdTime - 3.5) / 0.9) : 0.0;
+
+    // 1) Subtle Tinted 2.40m Wind-Domain Wash (Cool celadon-sky tint contrasts cleanly against warm stone!)
+    const zoneGrad = ctx.createRadialGradient(cx, cy, R_PIN * 0.6, cx, cy, R_WIND);
+    zoneGrad.addColorStop(0.0, `rgba(62, 146, 178, ${0.13 * alpha})`);
+    zoneGrad.addColorStop(0.55, `rgba(74, 162, 194, ${0.075 * alpha})`);
+    zoneGrad.addColorStop(0.88, `rgba(56, 138, 170, ${0.11 * alpha})`);
+    zoneGrad.addColorStop(1.0, `rgba(42, 116, 148, 0.0)`);
+    ctx.fillStyle = zoneGrad;
+    ctx.beginPath();
+    ctx.arc(cx, cy, R_WIND, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 2) Stage 1 (0.0s ~ 0.34s): Crisp Landing Impact Ring + Fast Initial Wavefront out to 2.40m
+    if (landingRingTime < 0.36) {
+      const t = landingRingTime / 0.36;
+      const ease = 1.0 - Math.pow(1.0 - t, 2.3);
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, R_PIN * (0.45 + 0.60 * ease), 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(36, 112, 146, ${(1.0 - t) * 0.78 * alpha})`;
+      ctx.lineWidth = 4.2 * (1.0 - t * 0.4);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, R_PIN * (0.45 + 0.60 * ease) - 1.2, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(240, 253, 255, ${(1.0 - t) * 0.92 * alpha})`;
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+
+      const waveR = R_PIN + (R_WIND - R_PIN) * ease;
+      ctx.beginPath();
+      ctx.arc(cx, cy, waveR, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(42, 122, 156, ${(1.0 - t) * 0.52 * alpha})`;
+      ctx.lineWidth = 2.8;
+      ctx.stroke();
+    }
+
+    // 3) Continuous Tinted Expanding Wind Ripples across the 2.4m Field (淡い色付きの波紋)
+    const rippleCount = 3;
+    const rippleRate = 0.72 + s3Factor * 0.28;
+    for (let w = 0; w < rippleCount; w++) {
+      const wf = ((elapsedTime * rippleRate) + w / rippleCount) % 1.0;
+      const rr = R_PIN + wf * (R_WIND - R_PIN);
+      const env = Math.sin(wf * Math.PI);
+
+      // Soft tinted cool-aqua ripple band
+      ctx.beginPath();
+      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(44, 124, 158, ${env * (0.28 + s3Factor * 0.08) * alpha})`;
+      ctx.lineWidth = 3.2 - wf * 1.2;
+      ctx.stroke();
+
+      // Bright leading crest on each ripple
+      ctx.beginPath();
+      ctx.arc(cx, cy, Math.max(2, rr - 1.4), 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(236, 252, 255, ${env * 0.48 * alpha})`;
+      ctx.lineWidth = 1.3;
+      ctx.stroke();
+    }
+
+    // 4) Distinct 2.40m Wind-Reach Boundary Ring (Dual-contrast so 2.4m reach is readable at a glance!)
+    const breath = Math.sin(elapsedTime * 3.2) * 1.4;
+    const outerR = R_WIND + breath * 0.35 * s4Factor;
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(38, 110, 142, ${(0.38 + s4Factor * 0.14) * alpha})`;
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, outerR - 1.5, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(238, 252, 255, ${(0.52 + s4Factor * 0.16) * alpha})`;
+    ctx.lineWidth = 1.3;
+    ctx.stroke();
+
+    // Stage 4 (3.5s+): Companion Double Wind-Crest Ring
+    if (s4Factor > 0.01) {
+      const innerCrestR = R_WIND - 11.5 - breath * 0.35;
+      ctx.beginPath();
+      ctx.arc(cx, cy, innerCrestR, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(42, 118, 150, ${0.32 * s4Factor * alpha})`;
+      ctx.lineWidth = 1.8;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(cx, cy, innerCrestR - 1.2, 0, Math.PI * 2);
+      ctx.strokeStyle = `rgba(240, 253, 255, ${0.46 * s4Factor * alpha})`;
+      ctx.lineWidth = 1.0;
+      ctx.stroke();
+    }
+
+    // 5) High-Visibility Radial Airflow Streamlines (ひと目で伝わる気流ライン)
+    const activeLines = holdTime >= 1.5 ? MAX_STREAMLINES : 36;
+    ctx.lineCap = 'round';
+    for (let i = 0; i < activeLines; i++) {
+      const p = slProgress[i];
+      const r0 = R_PIN + p * (R_WIND - R_PIN - 26);
+      const len = (24 + s3Factor * 14) * Math.sin(p * Math.PI);
+      if (len < 2.0) continue;
+      const r1 = Math.min(R_WIND - 2, r0 + len);
+      const ang = slAngle[i];
+      const cos = Math.cos(ang);
+      const sin = Math.sin(ang);
+
+      const ox = lerp(slOriginX[i], cx, 0.70);
+      const oy = lerp(slOriginY[i], cy, 0.70);
+      const env = Math.sin(p * Math.PI);
+
+      // Under-stroke in cool slate-teal (reads sharply over pale sunlit flagstones)
+      ctx.strokeStyle = `rgba(36, 108, 140, ${env * (0.40 + s3Factor * 0.12) * alpha})`;
+      ctx.lineWidth = 2.8 + s3Factor * 0.6;
+      ctx.beginPath();
+      ctx.moveTo(ox + cos * r0, oy + sin * r0);
+      ctx.lineTo(ox + cos * r1, oy + sin * r1);
+      ctx.stroke();
+
+      // Core highlight in crisp ice-cyan (reads sharply over dark/warm leaf piles)
+      ctx.strokeStyle = `rgba(238, 252, 255, ${env * (0.64 + s3Factor * 0.14) * alpha})`;
+      ctx.lineWidth = 1.4 + s3Factor * 0.3;
+      ctx.beginPath();
+      ctx.moveTo(ox + cos * (r0 + 1.5), oy + sin * (r0 + 1.5));
+      ctx.lineTo(ox + cos * r1, oy + sin * r1);
+      ctx.stroke();
+    }
+
+    // 6) Unmistakable Press-Point & Direct-Pinning Sign (`押下点に明瞭なサイン`, R_PIN = 0.48m)
+    const pinPulse = holdTime >= 1.5 ? Math.sin(elapsedTime * 15) * 1.6 : Math.sin(elapsedTime * 5) * 0.7;
+    const pinR = R_PIN + pinPulse * 0.5;
+
+    // Translucent downward-pressure disc inside 0.48m pinning circle
+    const pinDisc = ctx.createRadialGradient(cx, cy, 2, cx, cy, pinR);
+    pinDisc.addColorStop(0.0, `rgba(44, 120, 152, ${0.24 * alpha})`);
+    pinDisc.addColorStop(0.75, `rgba(56, 138, 170, ${0.15 * alpha})`);
+    pinDisc.addColorStop(1.0, `rgba(44, 120, 152, ${0.26 * alpha})`);
+    ctx.fillStyle = pinDisc;
+    ctx.beginPath();
+    ctx.arc(cx, cy, pinR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Dual-contrast 0.48m Hold-Zone Ring
+    ctx.beginPath();
+    ctx.arc(cx, cy, pinR, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(30, 98, 130, ${(0.64 + s3Factor * 0.16) * alpha})`;
+    ctx.lineWidth = 3.2;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, pinR - 1.2, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(242, 253, 255, ${0.88 * alpha})`;
+    ctx.lineWidth = 1.6;
+    ctx.stroke();
+
+    // 8 radial compression ticks around the 0.48m hold ring + crisp focal bullseye at exact press point
+    const tickSpin = elapsedTime * 0.45;
+    for (let k = 0; k < 8; k++) {
+      const ta = tickSpin + (k / 8) * Math.PI * 2;
+      const tc = Math.cos(ta);
+      const ts = Math.sin(ta);
+      const rIn = pinR - 6.5;
+      const rOut = pinR - 1.5;
+
+      ctx.strokeStyle = `rgba(30, 98, 130, ${0.56 * alpha})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.moveTo(cx + tc * rIn, cy + ts * rIn);
+      ctx.lineTo(cx + tc * rOut, cy + ts * rOut);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(244, 254, 255, ${0.85 * alpha})`;
+      ctx.lineWidth = 1.2;
+      ctx.beginPath();
+      ctx.moveTo(cx + tc * rIn, cy + ts * rIn);
+      ctx.lineTo(cx + tc * rOut, cy + ts * rOut);
+      ctx.stroke();
+    }
+
+    // Exact press-point center sign (clear concentric focal ring + luminous core dot)
+    ctx.beginPath();
+    ctx.arc(cx, cy, 8.5 + pinPulse * 0.35, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(28, 96, 128, ${0.72 * alpha})`;
+    ctx.lineWidth = 3.0;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, 8.5 + pinPulse * 0.35, 0, Math.PI * 2);
+    ctx.strokeStyle = `rgba(245, 254, 255, ${0.94 * alpha})`;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
+    ctx.fillStyle = `rgba(245, 254, 255, ${0.95 * alpha})`;
+    ctx.fill();
+
+    ctx.restore();
+  }
+
+  function renderEndingSunBreeze() {
+    ctx.save();
+    const p = breezeWaveProgress;
+    const cx = p * W;
+    const cy = p * H;
+    const grad = ctx.createLinearGradient(cx - 240, cy - 160, cx + 240, cy + 160);
+    const fade = Math.sin(Math.min(1.0, p / 1.15) * Math.PI);
+    grad.addColorStop(0.0, 'rgba(255, 244, 206, 0.0)');
+    grad.addColorStop(0.5, `rgba(255, 244, 206, ${0.22 * fade})`);
+    grad.addColorStop(1.0, 'rgba(255, 244, 206, 0.0)');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, H);
+    ctx.restore();
+  }
+
+  // ============================================================================
+  // 11. MAIN ANIMATION LOOP (Clamped dt, 60Hz / 120Hz ProMotion Ready)
+  // ============================================================================
+  let lastFrameTime = performance.now();
+
+  function frame(now) {
+    let dt = (now - lastFrameTime) * 0.001;
+    lastFrameTime = now;
+    if (!(dt > 0)) dt = 0.001;
+    else if (dt > 0.033) dt = 0.033;
+
+    stepSimulation(dt);
+    renderScene();
+    requestAnimationFrame(frame);
+  }
+
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
