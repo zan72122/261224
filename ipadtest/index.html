@@ -15,7 +15,7 @@
 </style>
 </head>
 <body>
-<h1>実機計測テスト v1</h1>
+<h1>実機計測テスト v2</h1>
 <div class="row">状態: <span id="status">計測中…</span></div>
 <div class="row"><span class="k">読み込み完了まで:</span> <span id="loadms">-</span> ms</div>
 <div class="row"><span class="k">画面:</span> <span id="scr">-</span></div>
@@ -26,7 +26,11 @@
 <script>
 var t0 = performance.now();
 window.addEventListener('load', function(){
-  document.getElementById('loadms').textContent = Math.round(performance.timing.loadEventEnd - performance.timing.navigationStart);
+  setTimeout(function(){
+    var nav = performance.getEntriesByType && performance.getEntriesByType('navigation')[0];
+    var ms = nav ? Math.round(nav.loadEventEnd) : Math.round(performance.now());
+    document.getElementById('loadms').textContent = ms;
+  }, 300);
 });
 document.getElementById('scr').textContent = screen.width + 'x' + screen.height + ' DPR=' + window.devicePixelRatio;
 try {
