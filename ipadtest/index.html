@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>実機計測テスト</title>
+<style>
+  body { font-family: sans-serif; background:#111; color:#fff; margin:24px; }
+  h1 { font-size:34px; margin:0 0 16px; }
+  .row { font-size:30px; margin:10px 0; }
+  .k { color:#8ecbff; }
+  #fps { font-size:64px; font-weight:bold; color:#7dff8a; }
+  #status { color:#ffd76e; }
+  canvas { background:#222; border:1px solid #555; }
+</style>
+</head>
+<body>
+<h1>実機計測テスト v1</h1>
+<div class="row">状態: <span id="status">計測中…</span></div>
+<div class="row"><span class="k">読み込み完了まで:</span> <span id="loadms">-</span> ms</div>
+<div class="row"><span class="k">画面:</span> <span id="scr">-</span></div>
+<div class="row"><span class="k">GPU:</span> <span id="gpu">-</span></div>
+<div class="row"><span class="k">FPS（10秒平均）:</span></div>
+<div id="fps">計測中</div>
+<canvas id="cv" width="600" height="300"></canvas>
+<script>
+var t0 = performance.now();
+window.addEventListener('load', function(){
+  document.getElementById('loadms').textContent = Math.round(performance.timing.loadEventEnd - performance.timing.navigationStart);
+});
+document.getElementById('scr').textContent = screen.width + 'x' + screen.height + ' DPR=' + window.devicePixelRatio;
+try {
+  var gl = document.createElement('canvas').getContext('webgl');
+  var ext = gl.getExtension('WEBGL_debug_renderer_info');
+  document.getElementById('gpu').textContent = ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+} catch(e){ document.getElementById('gpu').textContent = 'WebGL不可'; }
+// 回る図形を描きながら rAF で FPS を測る（軽い描画負荷つき）
+var cv = document.getElementById('cv'), ctx = cv.getContext('2d');
+var frames = 0, start = null, angle = 0;
+function loop(ts){
+  if (start === null) start = ts;
+  frames++;
+  angle += 0.03;
+  ctx.fillStyle = '#222'; ctx.fillRect(0,0,600,300);
+  for (var i=0;i<40;i++){
+    ctx.fillStyle = 'hsl(' + ((angle*50+i*9)%360) + ',80%,60%)';
+    var x = 300 + Math.cos(angle+i)*120, y = 150 + Math.sin(angle*1.3+i)*80;
+    ctx.beginPath(); ctx.arc(x,y,14,0,7); ctx.fill();
+  }
+  if (ts - start < 10000) { requestAnimationFrame(loop); }
+  else {
+    var fps = frames / ((ts - start)/1000);
+    document.getElementById('fps').textContent = fps.toFixed(1);
+    document.getElementById('status').textContent = '計測完了';
+  }
+}
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
